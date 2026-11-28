@@ -187,18 +187,22 @@ void cart_setDirection_a(uint8_t dir)
 //     // uint32_t _ = GPIOA->ODR;
 //     // GPIOA->ODR = (_ & 0xffffff00) | value;
 // }
+static void cart_gbaRomLatch(uint32_t addr)
+{
+    CART_WRITE_AD_L(KEIL_BYTE32(addr, 3));
+    CART_WRITE_AD_H(KEIL_BYTE32(addr, 2));
+    CART_WRITE_A(KEIL_BYTE32(addr, 1));
+    NOP2();
+    CART_CS1=0;
+}
+
 void cart_gbaRomAddrSetup(uint32_t addr)
 {
     // latch base address
     cart_setDirection_a(1);
     cart_setDirection_ad(1);
 
-    CART_WRITE_AD_L(KEIL_BYTE32(addr, 3));
-    CART_WRITE_AD_H(KEIL_BYTE32(addr, 2));
-    CART_WRITE_A(KEIL_BYTE32(addr, 1));
-
-    NOP2();       // 44ns
-    CART_CS1 = 0; // cs1=0
+    cart_gbaRomLatch(addr);
 }
 
 void cart_romRead_continuous(uint32_t addr, uint8_t *buf, uint16_t len)
@@ -294,6 +298,23 @@ void cart_romWrite(uint32_t addr, uint8_t *buf, uint16_t len)
 #if defined(__SDCC) && defined(ROM_WRITE_XDATA_FAST)
 uint8_t __xdata cart_verify_actual;
 #ifdef FLASHGBX_COMPAT
+/* AMD 页控制字仍各自锁存地址并产生完整写脉冲。 */
+void cart_romWrite_word(uint32_t addr,uint16_t value)
+{
+    cart_gbaRomLatch(addr);
+    if(!flashgbx_bus_cancelled) {
+        CART_WRITE_AD_L(value);
+        CART_WRITE_AD_H(value>>8);
+        NOP3();
+        CART_WR=0;
+        NOP5();
+        CART_WR=1;
+        if((uint16_t)addr==0xffffU) CART_WRITE_A((addr>>16)+1);
+    }
+    CART_CS1=1;
+}
+
+
 static uint8_t xdata rom_crc_flags;
 uint8_t __xdata __at (0x1c00) crc_ram_table[1024];
 extern const uint8_t __code __at (0xe000) crc32_wire0[256];

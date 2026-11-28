@@ -23,6 +23,7 @@ void cart_romRead_data(uint32_t addr, uint8_t __xdata *buf, uint16_t len);
 extern uint8_t __xdata cart_verify_actual;
 bit cart_romVerify_data(uint32_t addr, uint8_t __xdata *expected, uint16_t len);
 #ifdef FLASHGBX_COMPAT
+void cart_romWrite_word(uint32_t addr,uint16_t value);
 bit cart_romCRC32(uint32_t addr,uint32_t length) __reentrant;
 extern uint8_t __xdata __at (0x0000) fgx_read_page[64];
 uint8_t cart_reverse_table_prepare(void) __reentrant;

@@ -1,10 +1,27 @@
 # ChisFlash Carbonate（碳酸钙）
 
+ChisFlash Carbonate is a GB, GBC and GBA cartridge flasher. It uses its own USB identity and connects to FlashGBX through the [FlashGBX Rescue plugin](https://github.com/ChisLightyear/flashgbx-rescue/releases/latest).
+
+## RC39-SYNC firmware preview
+
+[Download RC39-SYNC for the original or modified PCB](https://github.com/ChisLightyear/ChisFlash-Carbonate/releases/tag/RC39-SYNC). This build reduces GPIO direction changes during GBA AMD buffered programming and streamlines the existing GBA write and verification routines. Choose the HEX for your PCB and flash it with STC-ISP. FlashGBX still displays `RC39-JRBASE` on the modified PCB and `RC39-O-JRBASE` on the original PCB.
+
+Both board variants build with SDCC 4.6.0. An ISP log records a successful flash of the modified PCB. Cartridge read/write and performance tests remain pending for this preview. The [RC39 JRBASE stable release](https://github.com/ChisLightyear/ChisFlash-Carbonate/releases/tag/RC39) remains available.
+
+<details>
+<summary>中文</summary>
+
+[下载 RC39-SYNC 预览固件](https://github.com/ChisLightyear/ChisFlash-Carbonate/releases/tag/RC39-SYNC)。本版减少了 GBA AMD 缓冲写入时重复切换 GPIO 方向的次数，并精简了已有的 GBA 写入和校验指令。按实际板型选择 HEX，用 STC-ISP 刷写。FlashGBX 仍会将改版板显示为 `RC39-JRBASE`，将原版板显示为 `RC39-O-JRBASE`。
+
+两种板型均已用 SDCC 4.6.0 构建。现有 ISP 日志记录了改版板刷入成功，预览版的卡带实机读写和提速幅度仍待验证。[RC39 JRBASE 正式版](https://github.com/ChisLightyear/ChisFlash-Carbonate/releases/tag/RC39) 仍可下载。
+
+</details>
+
 ChisFlash 碳酸钙 GB／GBC／GBA 卡带烧录器固件源码与发布文件。保留碳酸钙本名 USB 身份，通过插件接入官方 [FlashGBX](https://github.com/Lesserkuma/FlashGBX)。
 
-> **插件维护迁移：本次 RC39 发布是本仓库最后一次提供插件。** 随附 `chisflash_native.py` **0.3.3**；后续插件版本与下载统一移至 [FlashGBX Rescue](https://github.com/ChisLightyear/flashgbx-rescue)，请关注其[最新发布页](https://github.com/ChisLightyear/flashgbx-rescue/releases/latest)。本仓库继续维护碳酸钙固件。
+> **插件维护迁移：RC39 JRBASE 正式版是本仓库最后一次随附插件。** 随附 `chisflash_native.py` **0.3.3**；后续插件版本与下载统一移至 [FlashGBX Rescue](https://github.com/ChisLightyear/flashgbx-rescue)，请关注其[最新发布页](https://github.com/ChisLightyear/flashgbx-rescue/releases/latest)。本仓库继续维护碳酸钙固件。
 
-## 当前版本与下载
+## RC39 JRBASE 正式版与下载
 
 - 固件：改版板 `RC39-JRBASE`／原版板 `RC39-O-JRBASE`。
 - 本仓库最后附带的插件：`0.3.3`，对应官方 FlashGBX `5.2.1`。
@@ -44,7 +61,7 @@ ChisFlash 碳酸钙 GB／GBC／GBA 卡带烧录器固件源码与发布文件。
 
 配置按手册提取 S70GL02GS 扩展 ID，并保持 CFI 读取起点正确。插件 0.3.3 使用已有 ID 和 CFI 结果解决 01G／02G 同时匹配时的选择，不增加设备事务。两个 Die 的命令 A26 由卡带原有 Legacy Bank 映射产生。
 
-## 验证状态
+## RC39 JRBASE 正式版的验证状态
 
 当前两板型实际 HEX 已通过离线回归，包括配置命令表、Bank 参数、Intel 位交换和特殊编程路径。02G 独立双 Die 模型覆盖 8 个 Bank、两个 Die 的单字／缓冲编程、跨 128 MiB 边界和容量末端的选定扇区。
 
@@ -67,7 +84,8 @@ python firmware/original/build.py --variant original_flashgbx_rc32
 firmware/modified/             改版 PCB 固件源码与构建输入
 firmware/original/             原版 PCB 固件源码与构建输入
 firmware/*/upstream_lk/        上游算法源文件、固定提交与许可证
-releases/RC39/                当前两板型 HEX
+releases/RC39-SYNC/           RC39-SYNC 预览版两板型 HEX
+releases/RC39/                RC39 JRBASE 正式版两板型 HEX
 releases/RC33-NATIVE/         历史 RC33 文件
 plugin/                      本次最后提供的 0.3.3 与原有安装助手
 flashgbx/cartridge-profiles/  卡带配置

@@ -15,8 +15,9 @@ def ram_lookup(part):
 text=ram_lookup(text)
 begin=text.index('static void rom_kernel_verify_pipeline(')
 head,part=text[:begin],text[begin:]
-before='        clr _P61\n        mov dpl,r5\n        movx a,@dptr\n'
+before='        mov r0,dpl\n        mov r1,dph\n        mov dph,#>_board_reverse_ram\n        clr _P61\n'
 assert part.count(before)==1
-part=part.replace(before,before+'        nop\n        nop\n')
+# 在 RD 低电平内保存指针和准备反序表，覆盖原来的两个等待 NOP。
+part=part.replace(before,'        clr _P61\n'+before.removesuffix('        clr _P61\n'))
 text=head+part
 path.write_text(text,encoding='utf-8')

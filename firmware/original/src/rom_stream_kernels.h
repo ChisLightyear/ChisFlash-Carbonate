@@ -214,10 +214,8 @@ static void rom_kernel_write_pipeline(uint8_t count) __naked {
         inc dptr
     00991$:
         jb _flashgbx_bus_cancelled,00992$
-        mov a,r5
-        mov _P7,a
-        mov a,r6
-        mov _P2,a
+        mov _P7,r5
+        mov _P2,r6
         nop
         nop
         nop
@@ -273,15 +271,14 @@ static void rom_kernel_verify_pipeline(uint8_t count) __naked {
         mov r5,a
         inc dptr
         movx a,@dptr
-        mov r6,a
         clr _P60
         inc dptr
         nop
         nop
-        mov a,r5
+        xch a,r5
         nop
         cjne a,_P7,00993$
-        mov a,r6
+        mov a,r5
         cjne a,_P2,00994$
         setb _P60
         djnz r7,00991$

@@ -298,14 +298,12 @@ static void rom_kernel_verify_pipeline(uint8_t count) __naked {
         movx a,@dptr
         mov r6,a
         inc dptr
+        clr _P61
         mov r0,dpl
         mov r1,dph
         mov dph,#>_board_reverse_ram
-        clr _P61
         mov dpl,r5
         movx a,@dptr
-        nop
-        nop
         cjne a,_P0,00993$
         mov dpl,r6
         movx a,@dptr

@@ -442,12 +442,25 @@ static bit wait_program(uint32_t address,uint16_t v) {
     state.word[3]=sample;
     return 0;
 }
+/* 由本次 program_flash 事务设置，只有 GBA AMD 缓冲页使用。 */
+static bit share_amd_direction;
+
+static void write_amd_page_word(uint32_t address,uint16_t value) {
+#if defined(__SDCC) && defined(ROM_WRITE_XDATA_FAST)
+    if(share_amd_direction) {
+        if(!flashgbx_cancelled()) cart_romWrite_word(address,value);
+        return;
+    }
+#endif
+    write_unit(address,value,1);
+}
+
 static void flash_command(uint8_t i) {
     if(MODE==1 && dmg_buffer_fast && flashgbx_gbc_batch_fast && state.byte[4]<=1) {
         if(flashgbx_cancelled()) return;
         bus_word[0]=state.commands[i].value;
         cart_gbcWrite_block((uint16_t)state.commands[i].address,bus_word,1);
-    } else write_unit(state.commands[i].address,state.commands[i].value,1);
+    } else write_amd_page_word(state.commands[i].address,state.commands[i].value);
 }
 static bit program_save(uint8_t type) FGX_STACK;
 static bit fixed_method(uint8_t m) { return m==3 || m==4 || m==9 || m==10 || m==11 || m==12; }
@@ -585,6 +598,9 @@ static bit program_flash(void) FGX_STACK {
     uint16_t pos=0,n,unit=MODE==2?2:1,j,v=0;
     uint8_t verify_count;
     uint32_t start,last=ADDRESS;
+#if defined(__SDCC) && defined(ROM_WRITE_XDATA_FAST)
+    share_amd_direction=MODE==2 && state.byte[3]==2 && flashgbx_program_fast_mode;
+#endif
     if(!state.configured || (state.byte[2]!=1 && state.byte[2]!=2) || (MODE!=1 && MODE!=2)) return 0;
     if(!TRANSFER || TRANSFER>FGX_LIMIT || (MODE==2 && (TRANSFER&1))) return 0;
     if(!valid_range(TRANSFER,1)) return 0;
@@ -616,14 +632,17 @@ static bit program_flash(void) FGX_STACK {
             n=page_remaining(ADDRESS,BUFFER,unit);
             if(n>TRANSFER-pos) n=TRANSFER-pos;
             if(n>256*unit) n=256*unit;
+            /* AMD 页首共用输出方向，各命令仍独立锁存地址和产生片选脉冲。 */
+            if(share_amd_direction) { cart_setDirection_a(1); cart_setDirection_ad(1); }
             flash_command(0); flash_command(1);
-            write_unit(start,state.commands[2].value,1);
+            write_amd_page_word(start,state.commands[2].value);
             v=(unit==2?(n>>1):n)-1;
             if(state.byte[10]) {
                 v=amd_wire_byte((uint8_t)v,(uint8_t)state.commands[0].value)|
                     ((uint16_t)amd_wire_byte((uint8_t)v,(uint8_t)(state.commands[0].value>>8))<<8);
             } else v=amd_wire_byte((uint8_t)v,(uint8_t)state.commands[0].value);
-            write_unit(start,v,1);
+            write_amd_page_word(start,v);
+            if(share_amd_direction) { cart_setDirection_a(0); cart_setDirection_ad(0); }
         }
         if(MODE==2 && state.byte[3]==2) {
             /* GBA 缓冲页内地址连续，复用原生 XRAM 写入路径，避免每字重设总线。
@@ -639,7 +658,11 @@ static bit program_flash(void) FGX_STACK {
             v=cmdBuf[pos+j]; if(unit==2) v|=(uint16_t)cmdBuf[pos+j+1]<<8;
             last=ADDRESS; write_unit(ADDRESS,v,1); ++ADDRESS;
         }
-        if(state.byte[3]==2) write_unit(start,state.commands[5].value,1);
+        if(state.byte[3]==2) {
+            if(share_amd_direction) { cart_setDirection_a(1); cart_setDirection_ad(1); }
+            write_amd_page_word(start,state.commands[5].value);
+            if(share_amd_direction) { cart_setDirection_a(0); cart_setDirection_ad(0); }
+        }
         cart_gbcWrite_finish();
         if(MODE==1 && state.byte[5]) {
             lk_delay_us(10); CART_CS2=0; lk_delay_us(3); CART_CS2=1;

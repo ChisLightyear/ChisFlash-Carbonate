@@ -1,5 +1,9 @@
 # 固件源码
 
+The build commands below produce the RC39-SYNC preview. The USB firmware identity retains its existing RC39 JRBASE version string.
+
+以下命令构建 RC39-SYNC 预览版，USB 固件身份沿用原有 RC39 JRBASE 版本字符串。
+
 碳酸钙使用 STC8H 系列 MCU，固件用 SDCC 编译（8051，`-mmcs51 --model-large`）。
 
 | 目录 | 板型 | HEX 变体名 | 身份串 |
