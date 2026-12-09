@@ -2,6 +2,17 @@
 
 ChisFlash Carbonate is a GB, GBC and GBA cartridge flasher. It uses its own USB identity and connects to FlashGBX through the [FlashGBX Rescue plugin](https://github.com/ChisLightyear/flashgbx-rescue/releases/latest).
 
+## RC39.03 firmware
+
+The modified PCB reports `RC39.03` and the original PCB reports `RC39.03-O`. [Download the HEX for your PCB and read the release notes](https://github.com/ChisLightyear/ChisFlash-Carbonate/releases/tag/RC39.03).
+
+<details>
+<summary>中文</summary>
+
+改版板上报 `RC39.03`，原版板上报 `RC39.03-O`。[下载对应板型的 HEX 并查看更新日志](https://github.com/ChisLightyear/ChisFlash-Carbonate/releases/tag/RC39.03)。
+
+</details>
+
 ## RC39-SYNC firmware preview
 
 [Download RC39-SYNC for the original or modified PCB](https://github.com/ChisLightyear/ChisFlash-Carbonate/releases/tag/RC39-SYNC). This build reduces GPIO direction changes during GBA AMD buffered programming and streamlines the existing GBA write and verification routines. Choose the HEX for your PCB and flash it with STC-ISP. FlashGBX still displays `RC39-JRBASE` on the modified PCB and `RC39-O-JRBASE` on the original PCB.

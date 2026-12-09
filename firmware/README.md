@@ -1,15 +1,15 @@
 # 固件源码
 
-The build commands below produce the RC39-SYNC preview. The USB firmware identity retains its existing RC39 JRBASE version string.
+The build commands below produce RC39.03 for the modified PCB and RC39.03-O for the original PCB.
 
-以下命令构建 RC39-SYNC 预览版，USB 固件身份沿用原有 RC39 JRBASE 版本字符串。
+以下命令构建 RC39.03 固件。通过 `55 AA` 查询可读取下表中的身份串。
 
 碳酸钙使用 STC8H 系列 MCU，固件用 SDCC 编译（8051，`-mmcs51 --model-large`）。
 
 | 目录 | 板型 | HEX 变体名 | 身份串 |
 | --- | --- | --- | --- |
-| `modified/` | 改版 PCB（总线修复版） | `pcb_bus_flashgbx_20261028` | `ChisFlash FW C15 RC39-JRBASE` |
-| `original/` | 原版 PCB | `original_flashgbx_rc32` | `ChisFlash Original FW C15 RC39-O-JRBASE` |
+| `modified/` | 改版 PCB（总线修复版） | `pcb_bus_flashgbx_20261028` | `ChisFlash FW C15 RC39.03` |
+| `original/` | 原版 PCB | `original_flashgbx_rc32` | `ChisFlash Original FW C15 RC39.03-O` |
 
 两套源码的硬件映射不同，**不能混刷**。USB 身份为 `0483:0721`，产品名分别是 `ChisFlash Carbonate` 与 `ChisFlash Carbonate Original`。
 

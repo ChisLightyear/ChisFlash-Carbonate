@@ -37,7 +37,7 @@ static volatile uint16_t idle_ticks;
 static uint16_t memory3d_offset;
 static bit memory3d_active;
 static uint8_t xdata reply[64], bus_word[2];
-static uint8_t code probe_reply[] = "\x01" "ChisFlash FW C15 RC39-JRBASE\r\n";
+static uint8_t code probe_reply[] = "\x01" "ChisFlash FW C15 RC39.03\r\n";
 #define ADDRESS state.wide[0]
 #define TRANSFER state.word[0]
 #define BUFFER state.word[1]
