@@ -135,6 +135,7 @@ void usb_isr() COMPILER_ISR(25)
     if (intrusb & RSTIF)
     {
         usb_reset();
+        return;
     }
 
     // ep0
@@ -193,8 +194,8 @@ void usb_resume()
 
 void usb_reset()
 {
+    uart_usbReset();
 #ifdef FLASHGBX_COMPAT
-    flashgbx_reset();
     LED_RUN = 1;
     LED_ACT = 1;
 #endif

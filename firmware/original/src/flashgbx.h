@@ -2,8 +2,15 @@
 #define __FLASHGBX_H__
 
 #ifdef FLASHGBX_COMPAT
+#define PROTO_DETECT     0
+#define PROTO_A1_PENDING 1
+#define PROTO_LEGACY     2
+#define PROTO_FLASHGBX   3
+#define PROTO_FAULT      4
+extern volatile uint8_t flashgbx_proto;
 bit flashgbx_is_active(void);
 void flashgbx_reset(void);
+void flashgbx_begin_transaction(void);
 void flashgbx_mark_receive(void);
 bit flashgbx_packet_complete(void);
 bit flashgbx_cancelled(void);

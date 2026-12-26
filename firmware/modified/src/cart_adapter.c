@@ -212,6 +212,7 @@ void cart_romRead_continuous(uint32_t addr, uint8_t *buf, uint16_t len)
     cart_setDirection_ad(0);
     for (i = 0; i < len; i++)
     {
+        CANCEL_WRITE();
         // NOP6(); // tACC >110ns 132ns 可以放到后面？
         addr++; // tacc >110ns 这里有12周期 264ns 当做tacc了
 
@@ -487,41 +488,69 @@ void cart_romWrite_data(uint32_t addr, uint8_t __xdata *buf, uint16_t len)
 void cart_ramRead(uint32_t addr, uint8_t *buf, uint16_t len)
 {
     uint16_t i;
-
-    
+    uint8_t value = 0;
+#ifdef FLASHGBX_COMPAT
+    uint8_t saved_ie;
+#endif
+#ifdef GBC_READ_NO_EXTRA_PULLUP
+    uint8_t saved_pullup;
+#endif
 
     cart_setDirection_a(0);
+#ifdef GBC_READ_NO_EXTRA_PULLUP
+    saved_pullup = P2PU;
+    DisableP2nPullUp(PIN_ALL);
+#endif
     cart_setDirection_ad(1);
 
     // read bus
     for (i = 0; i < len; i++)
     {
+        CANCEL_WRITE();
         CART_WRITE_AD_L(KEIL_BYTE32(addr, 3));
         CART_WRITE_AD_H(KEIL_BYTE32(addr, 2));
+        NOP3();
 
-        CART_CS2 = 0; // cs2=0
-        CART_RD = 0;  // rd=0
+#ifdef FLASHGBX_COMPAT
+        saved_ie = IE2;
+        IE2 &= ~EUSB;
+        if (!flashgbx_bus_cancelled)
+        {
+            CART_CS2 = 0; // cs2=0
+            CART_RD = 0;  // rd=0
+            NOP20();      // taa 105ns toe 25ns (440ns)
+            value = CART_READ_A();
+            CART_RD = 1;  // rd=1
+            CART_CS2 = 1; // cs2=1
+        }
+        IE2 = saved_ie;
+        if (flashgbx_bus_cancelled)
+            break;
+#else
+        CART_CS2 = 0;
+        CART_RD = 0;
+        NOP20();
+        value = CART_READ_A();
+        CART_RD = 1;
+        CART_CS2 = 1;
+#endif
+        NOP4();
 
-        // taa 105ns toe 25ns
-        NOP20(); // 440ns
-
-        *buf = CART_READ_A();
-
-        CART_RD = 1;  // rd=1
-        CART_CS2 = 1; // cs2=1
-
+        *buf++ = value;
         addr++;
-        buf++;
     }
+#ifdef GBC_READ_NO_EXTRA_PULLUP
+    P2PU = saved_pullup;
+#endif
     cart_setDirection_ad(0);
-    
 }
 
 void cart_ramWrite(uint32_t addr, uint8_t *buf, uint16_t len)
 {
     uint16_t i;
-
-    
+#ifdef FLASHGBX_COMPAT
+    uint8_t saved_ie;
+#endif
 
     cart_setDirection_a(1);
     cart_setDirection_ad(1);
@@ -532,16 +561,35 @@ void cart_ramWrite(uint32_t addr, uint8_t *buf, uint16_t len)
         CANCEL_WRITE();
         CART_WRITE_AD_L(KEIL_BYTE32(addr, 3));
         CART_WRITE_AD_H(KEIL_BYTE32(addr, 2));
-
-        CART_CS2 = 0; // cs2=0
-
         CART_WRITE_A(*buf);
+        NOP3();
 
+#ifdef FLASHGBX_COMPAT
+        saved_ie = IE2;
+        IE2 &= ~EUSB;
+        if (!flashgbx_bus_cancelled)
+        {
+            CART_CS2 = 0; // cs2=0
+            NOP2();
+            CART_WR = 0;
+            NOP20(); // 440ns
+            CART_WR = 1;
+            NOP2();
+            CART_CS2 = 1;
+        }
+        IE2 = saved_ie;
+        if (flashgbx_bus_cancelled)
+            break;
+#else
+        CART_CS2 = 0;
+        NOP2();
         CART_WR = 0;
-        NOP20(); // 440ns
+        NOP20();
         CART_WR = 1;
-
+        NOP2();
         CART_CS2 = 1;
+#endif
+        NOP4();
 
         addr++;
         buf++;
@@ -549,7 +597,6 @@ void cart_ramWrite(uint32_t addr, uint8_t *buf, uint16_t len)
 
     cart_setDirection_a(0);
     cart_setDirection_ad(0);
-    
 }
 
 //
@@ -583,6 +630,7 @@ void cart_gbcRead(uint32_t addr, uint8_t *buf, uint16_t len)
     // read bus
     for (i = 0; i < len; i++)
     {
+        CANCEL_WRITE();
 #ifdef FLASHGBX_COMPAT
         if(fgx_state.byte[8]) CART_CS1=1;
         if(fgx_state.byte[11] && !fgx_state.byte[8] && addr<0x8000) {

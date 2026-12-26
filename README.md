@@ -2,6 +2,17 @@
 
 ChisFlash Carbonate is a GB, GBC and GBA cartridge flasher. It uses its own USB identity and connects to FlashGBX through the [FlashGBX Rescue plugin](https://github.com/ChisLightyear/flashgbx-rescue/releases/latest).
 
+## RC39.04 firmware
+
+Adds GBA FRAM commands (`0xE7`/`0xE8`), hardens RAM bus timing for both FRAM and SRAM, fixes power recovery and 5 V protection, and tightens protocol detection and cancellation handling. The modified PCB reports `RC39.04` and the original PCB reports `RC39.04-O`. [Download the HEX for your PCB and read the release notes](https://github.com/ChisLightyear/ChisFlash-Carbonate/releases/tag/RC39.04).
+
+<details>
+<summary>中文</summary>
+
+补齐 GBA 铁电（FRAM）命令（`0xE7`/`0xE8`），强化底层 RAM 读写时序以同时兼容正版 FRAM 与普通 SRAM，完善供电恢复与 5V 硬保护，并收紧协议识别与取消竞态处理。改版板上报 `RC39.04`，原版板上报 `RC39.04-O`。[下载对应板型的 HEX 并查看更新日志](https://github.com/ChisLightyear/ChisFlash-Carbonate/releases/tag/RC39.04)。
+
+</details>
+
 ## RC39.03 firmware
 
 The modified PCB reports `RC39.03` and the original PCB reports `RC39.03-O`. [Download the HEX for your PCB and read the release notes](https://github.com/ChisLightyear/ChisFlash-Carbonate/releases/tag/RC39.03).
@@ -45,7 +56,7 @@ ChisFlash 碳酸钙 GB／GBC／GBA 卡带烧录器固件源码与发布文件。
 | 原版 PCB | `releases/RC39/ChisFlash_RC39_O_JRBASE_Original_PCB.hex` |
 | 改版 PCB | `releases/RC39/ChisFlash_RC39_JRBASE_Modified_PCB.hex` |
 
-按实际 PCB 使用对应 HEX，沿用原有 STC 刷写工具。已刷 RC39 的设备无须重复刷写。旧 [RC33 发布](https://github.com/moribaka/ChisFlash-Carbonate/releases/tag/v0.2.1)及文件保留为历史版本。
+按实际 PCB 使用对应 HEX，沿用原有 STC 刷写工具。已刷 RC39 的设备无须重复刷写。旧 [RC33 发布](https://github.com/ChisLightyear/ChisFlash-Carbonate/releases/tag/v0.2.1)及文件保留为历史版本。
 
 ## RC39 的运行基线
 

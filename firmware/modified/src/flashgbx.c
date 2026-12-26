@@ -11,7 +11,8 @@
 #ifdef FLASHGBX_COMPAT
 #include "crc32_table.h"
 /* 协议数值为大端，ROM 数据保持原始字节顺序。 */
-extern uint16_t cmdBuf_i_wr, cmdBuf_i_rd;
+extern volatile uint16_t cmdBuf_i_wr;
+extern uint16_t cmdBuf_i_rd;
 extern uint8_t xdata cmdBuf[5500], responBuf[EP1IN_SIZE];
 void endpointClear(void) FGX_STACK;
 #define FGX_LIMIT 4096
@@ -20,6 +21,8 @@ FgxState xdata fgx_state;
 #define state fgx_state
 static FgxState xdata saved_state;
 static bit active;
+static volatile bit a1_dispatched;
+volatile uint8_t flashgbx_proto = PROTO_DETECT;
 static uint8_t pending, pending_type;
 static volatile uint8_t session_id;
 volatile bit flashgbx_bus_cancelled;
@@ -37,7 +40,7 @@ static volatile uint16_t idle_ticks;
 static uint16_t memory3d_offset;
 static bit memory3d_active;
 static uint8_t xdata reply[64], bus_word[2];
-static uint8_t code probe_reply[] = "\x01" "ChisFlash FW C15 RC39.03\r\n";
+static uint8_t code probe_reply[] = "\x01" "ChisFlash FW C15 RC39.04\r\n";
 #define ADDRESS state.wide[0]
 #define TRANSFER state.word[0]
 #define BUFFER state.word[1]
@@ -63,11 +66,20 @@ static void stream_poll_begin(void) {
     IE2=saved_ie;
 }
 static void select_power(uint8_t mode) {
+    if(flashgbx_cancelled()) return;
     board_setPower(mode);
     /* 覆盖慢启动存储器；按当前 MCU 时钟保留充足的上电稳定窗口。 */
-    if(mode && board_getPower()) { set_pullups(state.byte[14]); lk_delay_us(50000); lk_delay_us(50000); lk_delay_us(50000); }
+    if(!flashgbx_cancelled() && mode && board_getPower()) { set_pullups(state.byte[14]); lk_delay_us(50000); lk_delay_us(50000); lk_delay_us(50000); }
 }
 bit flashgbx_cancelled(void) { return transaction_id != session_id; }
+void flashgbx_begin_transaction(void) {
+    uint8_t saved_ea = EA;
+    EA = 0;
+    transaction_id = session_id;
+    flashgbx_bus_cancelled = 0;
+    cmdEnd = 0;
+    EA = saved_ea;
+}
 void flashgbx_tick(void) { if(idle_ticks<65535) ++idle_ticks; }
 static void idle_poweroff(void) {
     uint16_t ticks;
@@ -203,6 +215,7 @@ static bit send_packet(const uint8_t xdata *data, uint8_t size) {
     if(flashgbx_cancelled()) return 0;
     if(ep1Busy) { transport_fault=1; return 0; }
     saved_ie=IE2; IE2&=~EUSB;
+    if(flashgbx_cancelled()) { IE2=saved_ie; return 0; }
     usb_write_reg(INDEX,1);
 #ifdef __SDCC
     if(size==64 && data==fgx_read_page) usb_fifo_write_low64();
@@ -223,7 +236,7 @@ static void ack(uint8_t v) { reply[0]=v; send_packet(reply,1); }
 static void state_defaults(void) {
     memset(&state,0,sizeof(state));
     state.byte[14]=1; state.word[5]=0x80; state.word[6]=0x80;
-    voltage=board_getPower(); if(!voltage) voltage=1;
+    voltage=1;
 }
 bit fgx_send_word(uint16_t value) FGX_STACK {
     reply[0]=value>>8; reply[1]=value;
@@ -255,20 +268,118 @@ void flashgbx_reset(void) {
     ++session_id;
     CART_CS1=1; CART_CS2=1; CART_RD=1; CART_WR=1;
     CART_IRQ=1; SetP4nHighZInputMode(PIN_5);
-    active=0; pending=0; transport_fault=0; idle_ticks=0; memory3d_active=0;
+    active=0; a1_dispatched=0; flashgbx_proto=PROTO_DETECT;
+    pending=0; transport_fault=0; idle_ticks=0; memory3d_active=0;
     state_defaults();
-    cmdBuf_i_wr=0; cmdBuf_i_rd=0; ep1Busy=0;
+    if(!uart_is_legacy_running()) { cmdBuf_i_wr=0; cmdBuf_i_rd=0; }
+    ep1Busy=0;
 }
-bit flashgbx_is_active(void) { return active; }
+static bit is_probe_byte(uint8_t value) {
+    return value == 0x44 || value == 0x4b || value == 0x4c ||
+           (value >= 0x68 && value <= 0x6c);
+}
+static bit is_fgx_cmd(uint8_t value) {
+    return value >= 0xa0 || value == 0x55 || value == 0x4c || value == 0x30;
+}
+static void set_pending_safe(uint8_t cmd, uint8_t type) {
+    uint8_t saved_ie = IE2;
+    IE2 &= ~EUSB;
+    if (!flashgbx_cancelled()) {
+        pending = cmd;
+        pending_type = type;
+    }
+    IE2 = saved_ie;
+}
+static void set_fault_safe(void) {
+    uint8_t saved_ie = IE2;
+    IE2 &= ~EUSB;
+    if (!flashgbx_cancelled())
+        transport_fault = 1;
+    IE2 = saved_ie;
+}
+static void proto_fault(void) {
+    flashgbx_proto = PROTO_FAULT;
+    active = 0;
+    transport_fault = 1;
+    cmdBuf_i_wr = 0;
+    cmdBuf_i_rd = 0;
+}
+bit flashgbx_is_active(void) {
+    return flashgbx_proto == PROTO_FLASHGBX || flashgbx_proto == PROTO_A1_PENDING;
+}
 void flashgbx_mark_receive(void) {
-    idle_ticks=0;
-    /* FlashGBX 探测后会重开串口并直接 AD 查询，不会再次发送 A1。 */
-    if(cmdBuf_i_wr && (cmdBuf[0]>=0xa0 || cmdBuf[0]==0x55)) active=1;
+    uint16_t wr, i, frame_size;
+    uint8_t skip, max_hi = (uint8_t)(sizeof(cmdBuf) >> 8);
+    idle_ticks = 0;
+    wr = cmdBuf_i_wr;
+    if (!wr || flashgbx_proto == PROTO_LEGACY || flashgbx_proto == PROTO_FAULT)
+        return;
+    if (flashgbx_proto == PROTO_FLASHGBX) {
+        active = 1;
+        return;
+    }
+    if (flashgbx_proto == PROTO_A1_PENDING) {
+        uint8_t next_b;
+        if (!a1_dispatched) {
+            if (wr < 2) return;
+            next_b = cmdBuf[1];
+        } else {
+            next_b = cmdBuf[0];
+        }
+        if (!is_fgx_cmd(next_b)) { proto_fault(); return; }
+        flashgbx_proto = PROTO_FLASHGBX;
+        active = 1;
+        return;
+    }
+    /* PROTO_DETECT: 单次 O(N) 滑移已知 probe 前缀，仅允许通向 0x55/0xA1 握手。 */
+    skip = 0;
+    while (skip < 255 && (uint16_t)skip < wr && is_probe_byte(cmdBuf[skip]))
+        skip++;
+    if (skip > 0) {
+        if ((uint16_t)skip == wr) {
+            if (wr > 1) {
+                cmdBuf[0] = cmdBuf[wr - 1];
+                cmdBuf_i_wr = 1;
+            }
+            return;
+        }
+        if (cmdBuf[skip] == 0x55 || cmdBuf[skip] == 0xa1) {
+            for (i = skip; i < wr; i++)
+                cmdBuf[i - skip] = cmdBuf[i];
+            wr -= skip;
+            cmdBuf_i_wr = wr;
+        } else if (!(skip == 1 && cmdBuf[1] <= max_hi)) {
+            proto_fault();
+            return;
+        }
+    }
+    if (wr == 1) {
+        if (cmdBuf[0] == 0xa1) {
+            flashgbx_proto = PROTO_A1_PENDING;
+            a1_dispatched = 0;
+            active = 1;
+        }
+        return;
+    }
+    if (cmdBuf[0] == 0x55 && cmdBuf[1] == 0xaa) {
+        flashgbx_proto = PROTO_FLASHGBX;
+        active = 1;
+        return;
+    }
+    frame_size = (uint16_t)cmdBuf[0] | ((uint16_t)cmdBuf[1] << 8);
+    if (frame_size < 5 || frame_size > sizeof(cmdBuf)) {
+        proto_fault();
+        return;
+    }
+    if (wr >= 3) {
+        flashgbx_proto = PROTO_LEGACY;
+        active = 0;
+    }
 }
-static uint16_t expected(void) {
+static uint16_t expected_len(uint16_t wr) {
     if(pending==0xaf) return sizeof(state);
     if(pending) return TRANSFER;
-    if(!cmdBuf_i_wr) return 1;
+    if(!wr) return 1;
     switch(cmdBuf[0]) {
     case 0x55: case 0x4c: case 0xfe: case 0xc5: case 0xc6: case 0xc7: return 2;
     case 0xa6: return 10;
@@ -276,12 +387,15 @@ static uint16_t expected(void) {
     case 0xc2: case 0xd2: return 7;
     case 0xa9: case 0xd5: return 5;
     case 0xa7: return 40;
-    case 0xb8: return cmdBuf_i_wr<2?2:2+(uint16_t)cmdBuf[1]*5;
-    case 0xd4: return cmdBuf_i_wr<3?3:3+(uint16_t)cmdBuf[2]*6;
+    case 0xb8: return wr<2?2:2+(uint16_t)cmdBuf[1]*5;
+    case 0xd4: return wr<3?3:3+(uint16_t)cmdBuf[2]*6;
     default: return 1;
     }
 }
-bit flashgbx_packet_complete(void) { return cmdBuf_i_wr && cmdBuf_i_wr>=expected(); }
+bit flashgbx_packet_complete(void) {
+    uint16_t wr = cmdBuf_i_wr;
+    return wr && wr >= expected_len(wr);
+}
 static void query_info(void) {
     uint8_t i;
     reply[0]=8; reply[1]='C'; reply[2]=0; reply[3]=15;
@@ -922,9 +1036,19 @@ static void read_3d(void) FGX_STACK {
     if(!(TRANSFER&63)) send_packet(reply,0);
 }
 static bit set_pins(uint32_t mask,uint8_t high) FGX_STACK {
-    uint8_t index,bits;
+    uint8_t index,bits,saved_ie;
     if(mask&0x80000000UL || high>1) return 0;
-    if(mask&1) board_setPower(high?voltage:0);
+    saved_ie=IE2; IE2&=~EUSB;
+    if(flashgbx_cancelled() || ((mask&1) && high && voltage==2 && MODE!=1)) { IE2=saved_ie; return 0; }
+    if(mask&1) {
+        uint8_t target=high?voltage:0;
+        IE2=saved_ie;
+        if(flashgbx_cancelled()) return 0;
+        board_setPower(target);
+        if(flashgbx_cancelled()) return 0;
+        saved_ie=IE2; IE2&=~EUSB;
+        if(flashgbx_cancelled()) { IE2=saved_ie; return 0; }
+    }
     if(mask&2) P16=high;
     if(mask&4) CART_WR=high;
     if(mask&8) CART_RD=high;
@@ -939,31 +1063,58 @@ static bit set_pins(uint32_t mask,uint8_t high) FGX_STACK {
     }
     if(mask&(1UL<<29)) CART_CS2=high;
     if(mask&(1UL<<30)) { SetP4nPushPullMode(PIN_5); CART_IRQ=high; }
+    IE2=saved_ie;
     return 1;
 }
 bit flashgbx_handle(void) FGX_STACK {
-    uint16_t len,i,offset;
-    uint8_t command,result=1;
+    uint16_t len,wr,i,offset;
+    uint8_t command,result=1,pend_snap,proto_snap;
     uint8_t saved_ie;
-    uint8_t saved_ea;
+    bit do_idle=0;
     uint32_t value;
-    /* 原子开始事务，避免 USB 复位与清除总线取消位交错。 */
-    saved_ea=EA; EA=0;
-    transaction_id=session_id; flashgbx_bus_cancelled=0;
-    EA=saved_ea;
-    if(!active) return 0;
-    if(transport_fault) return 1;
-    if(!cmdBuf_i_wr) { idle_poweroff(); return 1; }
-    len=expected(); if(cmdBuf_i_wr<len) return 1;
-    if(pending) {
-        command=pending; pending=0;
+    /* 短临界区原子读取协议状态、长度快照与 expected_len，防 16 位撕裂及 ISR 并发复位。 */
+    saved_ie=IE2; IE2&=~EUSB;
+    proto_snap=flashgbx_proto;
+    if(proto_snap!=PROTO_FLASHGBX && proto_snap!=PROTO_A1_PENDING) {
+        IE2=saved_ie;
+        return 0;
+    }
+    if(transport_fault) { IE2=saved_ie; return 1; }
+    wr=cmdBuf_i_wr;
+    if(!wr) {
+        do_idle=(proto_snap==PROTO_FLASHGBX);
+        IE2=saved_ie;
+        if(do_idle) idle_poweroff();
+        return 1;
+    }
+    if(proto_snap==PROTO_A1_PENDING) {
+        if(a1_dispatched || wr!=1 || cmdBuf[0]!=0xa1) {
+            IE2=saved_ie;
+            return 1;
+        }
+        a1_dispatched=1;
+        flashgbx_begin_transaction();
+        IE2=saved_ie;
+        query_info();
+        consume(1);
+        return 1;
+    }
+    len=expected_len(wr);
+    if(wr<len) { IE2=saved_ie; return 1; }
+    pend_snap=pending;
+    if(pend_snap) pending=0;
+    command=cmdBuf[0];
+    flashgbx_begin_transaction();
+    IE2=saved_ie;
+    if(pend_snap) {
+        command=pend_snap;
         if(command==0xaf) {
             memcpy(&saved_state,cmdBuf,sizeof(state));
             result=1;
             saved_ie=IE2; IE2&=~EUSB;
             if(flashgbx_cancelled()) { IE2=saved_ie; return 1; }
             if(saved_state.word[0]>FGX_READ_LIMIT || saved_state.byte[0]>2 ||
-               saved_state.selected_voltage<1 || saved_state.selected_voltage>2 || (saved_state.byte[0]==2 && saved_state.selected_voltage==2) || saved_state.configured>1 ||
+               saved_state.selected_voltage<1 || saved_state.selected_voltage>2 || (saved_state.selected_voltage==2 && saved_state.byte[0]!=1) || saved_state.configured>1 ||
                saved_state.byte[14]>3 || saved_state.byte[15]>1 || saved_state.byte[16]>1 ||
                saved_state.wide[1]>32767000UL ||
                saved_state.bank_count>3 ||
@@ -999,7 +1150,7 @@ bit flashgbx_handle(void) FGX_STACK {
         }
         consume(len); return 1;
     }
-    command=cmdBuf[0];
+    if(flashgbx_cancelled()) return 1;
     if(memory3d_active && command!=0xc8) {
         CART_CS1=1; cart_setDirection_a(0); cart_setDirection_ad(0);
         ADDRESS+=BUFFER/2; memory3d_active=0;
@@ -1008,7 +1159,7 @@ bit flashgbx_handle(void) FGX_STACK {
     /* 流式读取允许 8 KiB；所有跟随原始输入载荷的写命令仍限制为接收缓冲可容纳的 4 KiB。 */
     if(TRANSFER>FGX_LIMIT && (command==0xb3 || command==0xc4 || command==0xd3 || command==0xc6 ||
        command==0xc7 || command==0xb6 || command==0xb7 || command==0xb9)) {
-        ack(2);transport_fault=1;consume(len);return 1;
+        ack(2);set_fault_safe();consume(len);return 1;
     }
     if(!board_getPower() && (command==0xb1 || command==0xb2 || command==0xc1 || command==0xc2 ||
        command==0xc3 || command==0xca || command==0xd1 || command==0xd2 || command==0xd4 || command==0xd5)) {
@@ -1016,6 +1167,7 @@ bit flashgbx_handle(void) FGX_STACK {
     }
     switch(command) {
     case 0xa0:
+        if(flashgbx_cancelled()) return 1;
         for(i=0;i<20;i++) { P16=1; P16=0; P16=1; P16=0; } ack(1); break;
     case 0x55:
         if(cmdBuf[1]==0xaa) {
@@ -1026,6 +1178,7 @@ bit flashgbx_handle(void) FGX_STACK {
     case 0x4c: ack(cmdBuf[1]==0x4b?0xff:2); break;
     case 0xa1: query_info(); break;
     case 0xa2:
+        if(flashgbx_cancelled()) return 1;
         value=(MODE!=2 || !board_getPower());
         if(MODE!=2) state.configured=0;
         MODE=2; voltage=1; select_power(voltage); apply_aux_pin(); special_failed=0;
@@ -1033,21 +1186,31 @@ bit flashgbx_handle(void) FGX_STACK {
         if(value) lk_agb_bootup_sequence();
         ack(special_failed?2:1); break;
     case 0xa3:
+        if(flashgbx_cancelled()) return 1;
         /* 烧录流程先选电压再重复选择 GB 模式；同模式命令必须保留已选电压。 */
         if(MODE!=1) { state.configured=0; voltage=2; }
         MODE=1; select_power(voltage); apply_aux_pin(); ack(1); break;
-    case 0xa4: voltage=1; select_power(voltage); ack(1); break;
-    case 0xa5: if(MODE==2) { ack(2); break; } voltage=2; select_power(voltage); ack(1); break;
+    case 0xa4:
+        if(flashgbx_cancelled()) return 1;
+        voltage=1; select_power(voltage); ack(1); break;
+    case 0xa5:
+        if(flashgbx_cancelled()) return 1;
+        if(MODE!=1) { ack(2); break; } voltage=2; select_power(voltage); ack(1); break;
     case 0xa6: ack(set_variable(cmdBuf[1],be32(2),be32(6))?1:2); break;
     case 0xad: put32(get_variable(cmdBuf[1],be32(2))); send_packet(reply,4); break;
     case 0xa8:
+        if(flashgbx_cancelled()) return 1;
         CART_RD=1; CART_WR=1; CART_CS1=1; CART_CS2=1;
         cart_setDirection_ad(0); cart_setDirection_a(0); ack(1); break;
     case 0xa9:
         value=be32(1);
         while(value-- && !flashgbx_cancelled()) { P16=1; _nop_(); P16=0; _nop_(); } ack(1); break;
-    case 0xab: set_pullups(1); ack(1); break;
-    case 0xac: set_pullups(0); ack(1); break;
+    case 0xab:
+        if(flashgbx_cancelled()) return 1;
+        set_pullups(1); ack(1); break;
+    case 0xac:
+        if(flashgbx_cancelled()) return 1;
+        set_pullups(0); ack(1); break;
     case 0xb1: case 0xc1: case 0xc3: read_stream(command); break;
     case 0xb5:
         if(MODE!=1 || !board_getPower() || !TRANSFER || TRANSFER>32 || (TRANSFER&1) || ADDRESS+TRANSFER/2>256) { ack(2); break; }
@@ -1055,8 +1218,8 @@ bit flashgbx_handle(void) FGX_STACK {
     case 0xc8: read_3d(); break;
     case 0xc5: read_eeprom(cmdBuf[1]); break;
     case 0xc6: case 0xc7:
-        if(!TRANSFER || TRANSFER>FGX_LIMIT) { ack(2); transport_fault=1; }
-        else { pending=command; pending_type=cmdBuf[1]; }
+        if(!TRANSFER || TRANSFER>FGX_LIMIT) { ack(2); set_fault_safe(); }
+        else set_pending_safe(command, cmdBuf[1]);
         break;
     case 0xca:
         if(MODE!=2) { ack(2); break; }
@@ -1067,8 +1230,8 @@ bit flashgbx_handle(void) FGX_STACK {
         if(MODE!=2) ack(2); else { write_unit(be32(1),be16(5),1); ack(1); } break;
     case 0xb3: case 0xc4: case 0xd3: case 0xb6: case 0xb7: case 0xb9:
         /* 长度无效时无法定位后续数据边界，必须隔离到重连，避免把数据当写命令。 */
-        if(!TRANSFER || TRANSFER>FGX_LIMIT) { ack(2); transport_fault=1; }
-        else pending=command;
+        if(!TRANSFER || TRANSFER>FGX_LIMIT) { ack(2); set_fault_safe(); }
+        else set_pending_safe(command, 0);
         break;
     case 0xd4:
         if(MODE!=1 && MODE!=2) { ack(2); break; }
@@ -1093,6 +1256,7 @@ bit flashgbx_handle(void) FGX_STACK {
         for(i=0;i<state.bank_count;i++) { state.bank_address[i]=be32(2+i*5); state.bank_mode[i]=cmdBuf[6+i*5]; }
         ack(1); break;
     case 0xb4:
+        if(flashgbx_cancelled()) return 1;
         /* FlashGBX 的卡带分析在 AGB 模式也会发送 B4 清理。
            /RD、/WR 保持高电平，GBA 的 /CS2 脉冲不会形成存档写周期。 */
         CART_RD=1; CART_WR=1;
@@ -1106,22 +1270,27 @@ bit flashgbx_handle(void) FGX_STACK {
     case 0xae:
         for(i=0;i<sizeof(state);i+=64) { offset=sizeof(state)-i; if(!send_packet((uint8_t xdata *)&state+i,offset>64?64:offset)) break; }
         break;
-    case 0xaf: pending=command; break;
+    case 0xaf: set_pending_safe(command, 0); break;
     case 0xf2:
+        if(flashgbx_cancelled()) return 1;
+        if(voltage==2 && MODE!=1) { ack(2); break; }
         value=!board_getPower(); select_power(voltage); apply_aux_pin();
         if(value && MODE==2) { special_failed=0; lk_agb_bootup_sequence(); }
         ack(1); break;
     case 0xf3:
+        if(flashgbx_cancelled()) return 1;
         CART_CS1=1; CART_CS2=1; CART_RD=1; CART_WR=1;
         cart_setDirection_a(0); cart_setDirection_ad(0); board_setPower(0); apply_aux_pin(); ack(1); break;
     case 0xf4: ack(board_getPower()!=0); break;
     case 0xfe: ack((uint8_t)~cmdBuf[1]); break;
-    case 0xf5: ack(set_pins(be32(1),cmdBuf[5])?1:2); break;
+    case 0xf5:
+        if(flashgbx_cancelled()) return 1;
+        ack(set_pins(be32(1),cmdBuf[5])?1:2); break;
     case 0xf6: ack(0); break; /* 没有安装实体模式/插卡检测开关，握手也不声明这些能力。 */
     case 0x30: ack(1); break;
     case 0xf1:
         /* 未支持的流式命令可能紧跟原始数据，隔离到重连，避免当作新命令执行。 */
-        ack(2); transport_fault=1; break;
+        ack(2); set_fault_safe(); break;
     /* 特殊卡带、EEPROM、RTC、bootloader 需独立实现，禁止伪造成功。 */
     default: ack(2); break;
     }

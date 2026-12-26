@@ -52,19 +52,25 @@
 //     uint8_t payload[];
 // } Desc_respon_t;
 
-uint16_t cmdBuf_i_wr = 0;
+volatile uint16_t cmdBuf_i_wr = 0;
 uint16_t cmdBuf_i_rd = 0;
 uint8_t xdata cmdBuf[5500];
 
 uint8_t xdata responCrc[2] = {0, 0};
 uint8_t xdata responBuf[EP1IN_SIZE];
 
-BOOL cmdEnd = 0;
+volatile BOOL cmdEnd = 0;
 BOOL currentRts = 0;
 BOOL currentDtr = 0;
 
 /* 整帧执行期间保持 OUT 端点关闭，不能让下一帧覆盖当前缓冲。 */
 static volatile bit legacy_running;
+static volatile bit legacy_flush_out;
+static volatile bit rx_pending;
+static bit legacy_power_off;
+#ifdef FLASHGBX_COMPAT
+void lk_delay_us(uint16_t us) __reentrant;
+#endif
 #ifdef __SDCC
 #define UART_STACK __reentrant
 #else
@@ -75,15 +81,10 @@ static volatile bit legacy_running;
 void endpointClear(void) UART_STACK;
 void uart_clearRecvBuf();
 
-#ifdef FLASHGBX_COMPAT
-static bit flashgbx_is_probe_byte(uint8_t value)
+bit uart_is_legacy_running(void)
 {
-    return value == 0x44 || value == 0x55 || value == 0x68 ||
-           value == 0x69 || value == 0x6A || value == 0x6B ||
-           value == 0x6C || value == 0xAA || value == 0x4B ||
-           value == 0x4C || value == 0xFE || value == 0xF1;
+    return legacy_running;
 }
-#endif
 
 void romGetID();
 void romEraseChip();
@@ -110,6 +111,56 @@ void gbcBusProbe();
 void cart_power();
 void cart_phi();
 
+static void uart_abort(bit is_usb_reset)
+{
+    LED_ACT = 1;
+    cmdEnd = 1;
+    CART_CS1 = 1;
+    CART_CS2 = 1;
+    CART_RD = 1;
+    CART_WR = 1;
+#ifdef FLASHGBX_COMPAT
+    flashgbx_reset();
+#endif
+    if (!is_usb_reset)
+    {
+        usb_write_reg(INDEX, UART_EP_INDEX);
+#ifdef FLASHGBX_COMPAT
+        /* CDC 控制线变化不重置主机的数据序号，清 FIFO 时必须保留 DATA0/DATA1。
+           只有 USB 复位或 CLEAR_FEATURE 等标准请求才能同步重置序号。 */
+        usb_write_reg(INCSR1, INFLUSH);
+#endif
+    }
+    if (!legacy_running)
+    {
+        cmdBuf_i_wr = 0;
+        cmdBuf_i_rd = 0;
+        rx_pending = 0;
+        legacy_flush_out = 0;
+        if (!is_usb_reset)
+        {
+            usb_write_reg(INDEX, UART_RX_EP_INDEX);
+#ifdef FLASHGBX_COMPAT
+            usb_write_reg(OUTCSR1, OUTFLUSH);
+#endif
+            usb_write_reg(OUTCSR1, 0);
+        }
+    }
+    else if (!is_usb_reset)
+    {
+        /* 旧事务仍持有 cmdBuf：CDC 取消不得立即 OUTFLUSH 破坏背压，交给主循环唯一出口处理。 */
+        legacy_flush_out = 1;
+    }
+}
+
+void uart_usbReset(void)
+{
+    currentRts = 0;
+    currentDtr = 0;
+    legacy_power_off = 0;
+    uart_abort(1);
+}
+
 // 流控回调
 void uart_setControlLine(BOOL rts, BOOL dtr)
 {
@@ -120,31 +171,7 @@ void uart_setControlLine(BOOL rts, BOOL dtr)
 #endif
         )
     {
-        LED_ACT = 1;
-        legacy_running = 0;
-        cmdBuf_i_wr = 0;
-        cmdBuf_i_rd = 0;
-        // memset(cmdBuf, 0, sizeof(cmdBuf));
-        
-        
-        CART_CS1 = 1;
-        CART_CS2 = 1;
-        CART_RD = 1;
-        CART_WR = 1;
-        cmdEnd = 1;
-#ifdef FLASHGBX_COMPAT
-        flashgbx_reset();
-#endif
-
-        usb_write_reg(INDEX, UART_EP_INDEX);
-#ifdef FLASHGBX_COMPAT
-        /* CDC 控制线变化不重置主机的数据序号，清 FIFO 时必须保留 DATA0/DATA1。
-           只有 USB 复位或 CLEAR_FEATURE 等标准请求才能同步重置序号。 */
-        usb_write_reg(INCSR1, INFLUSH);
-        usb_write_reg(INDEX, UART_RX_EP_INDEX);
-        usb_write_reg(OUTCSR1, OUTFLUSH);
-#endif
-        usb_write_reg(OUTCSR1, 0);
+        uart_abort(0);
     }
 
     currentRts = rts;
@@ -286,6 +313,20 @@ static void uart_fifo_to_xram_burst(uint8_t xdata *target,uint8_t count) __naked
     __endasm;
 }
 #endif
+static void uart_rx_fault_flush(void)
+{
+#ifdef FLASHGBX_COMPAT
+    flashgbx_proto = PROTO_FAULT;
+#endif
+    cmdBuf_i_wr = 0;
+    cmdBuf_i_rd = 0;
+    usb_write_reg(INDEX, UART_RX_EP_INDEX);
+#ifdef FLASHGBX_COMPAT
+    usb_write_reg(OUTCSR1, OUTFLUSH);
+#endif
+    usb_write_reg(OUTCSR1, 0);
+}
+
 void uart_cmdRecv()
 {
     uint8_t cnt1, cnt2;
@@ -297,6 +338,19 @@ void uart_cmdRecv()
     uint8_t __xdata *writePtr;
 #endif
 
+    if (legacy_running)
+    {
+        rx_pending = 1;
+        return;
+    }
+#ifdef FLASHGBX_COMPAT
+    if (flashgbx_proto == PROTO_FAULT)
+    {
+        uart_rx_fault_flush();
+        return;
+    }
+#endif
+
     remainSize = sizeof(cmdBuf) - cmdBuf_i_wr;
 
     cnt1 = usb_read_reg(OUTCOUNT1);
@@ -304,7 +358,10 @@ void uart_cmdRecv()
     cnt = ((cnt2 & 0x07) << 8) | cnt1;
 
     if (cnt > remainSize)
+    {
+        uart_rx_fault_flush();
         return;
+    }
 
 #if defined(__SDCC) && defined(USB_RX_PACKET_FAST)
     // 主循环在 USB ISR 返回前不会运行，一次发布整包计数与逐字更新等价。
@@ -347,22 +404,17 @@ void uart_cmdRecv()
 #endif
 
 #ifdef FLASHGBX_COMPAT
-    /* FlashGBX 命令必须在 USB FIFO 已经复制到 cmdBuf 后再解析。
-       之前在读 FIFO 前检查 active，实际 A1 等首包会被漏掉。 */
+    /* FlashGBX 命令必须在 USB FIFO 已经复制到 cmdBuf 后再解析。 */
     flashgbx_mark_receive();
-    if (flashgbx_is_active())
+    if (flashgbx_proto == PROTO_FAULT)
+    {
+        uart_rx_fault_flush();
+        return;
+    }
+    if (flashgbx_proto == PROTO_FLASHGBX || flashgbx_proto == PROTO_A1_PENDING)
     {
         if (!flashgbx_packet_complete())
             endpointClear();
-        return;
-    }
-    /* FlashGBX 会先探测其它硬件协议。兼容变体需要消费这些探测包，
-       否则 OUT 端点会保持 OPRDY，后续 A1 查询无法进入 FIFO。 */
-    if (cmdBuf_i_wr > 0 && cmdBuf_i_wr <= 2 &&
-        flashgbx_is_probe_byte(cmdBuf[0]))
-    {
-        endpointClear();
-        uart_clearRecvBuf();
         return;
     }
 #endif
@@ -373,7 +425,12 @@ void uart_cmdRecv()
         endpointClear();
         return;
     }
-    packSize = reverse2(*((uint16_t *)cmdBuf));
+    packSize = (uint16_t)cmdBuf[0] | ((uint16_t)cmdBuf[1] << 8);
+    if (packSize < 5 || packSize > sizeof(cmdBuf) || cmdBuf_i_wr > packSize)
+    {
+        uart_rx_fault_flush();
+        return;
+    }
     if (cmdBuf_i_wr < packSize)
         endpointClear();
 }
@@ -445,6 +502,130 @@ void uart_clearRecvBuf()
     // memset(cmdBuf, 0, sizeof(cmdBuf));
 }
 
+static bit legacy_power_on(uint8_t mode)
+{
+    uint8_t prev = board_getPower();
+    board_setPower(mode);
+#ifdef FLASHGBX_COMPAT
+    if (cmdEnd || flashgbx_cancelled() || board_getPower() != mode)
+        return 0;
+    if (mode && prev != mode)
+    {
+        /* 复用现有可取消稳定窗口，覆盖 FM18W08 tPU >= 10ms 等慢启动器件。 */
+        lk_delay_us(50000);
+        lk_delay_us(50000);
+        lk_delay_us(50000);
+        if (cmdEnd || flashgbx_cancelled() || board_getPower() != mode)
+            return 0;
+    }
+#else
+    (void)prev;
+    if (cmdEnd || board_getPower() != mode)
+        return 0;
+#endif
+    return 1;
+}
+
+static bit legacy_prepare_power(bit is_gba)
+{
+    uint8_t pwr = board_getPower();
+    if (pwr == 0)
+    {
+        if (legacy_power_off)
+            return 0;
+        return legacy_power_on(1);
+    }
+    if (is_gba && pwr == 2)
+        return legacy_power_on(1);
+    return 1;
+}
+
+static void rom_cmd(uint32_t addr, uint16_t val)
+{
+    uint8_t cmd[2];
+    cmd[0] = (uint8_t)val;
+    cmd[1] = (uint8_t)(val >> 8);
+    cart_romWrite(addr, cmd, 1);
+}
+
+static void rom_unlock(void)
+{
+    rom_cmd(0x555, 0xaa);
+    rom_cmd(0x2aa, 0x55);
+}
+
+static void gbc_cmd(uint32_t addr, uint8_t val)
+{
+    cart_gbcWrite(addr, &val, 1);
+}
+
+static void gbc_unlock(void)
+{
+    gbc_cmd(0xaaa, 0xaa);
+    gbc_cmd(0x555, 0x55);
+}
+
+static void ram_cmd(uint16_t addr, uint8_t val)
+{
+    cart_ramWrite(addr, &val, 1);
+}
+
+static bit legacy_frame_valid(uint8_t cmdCode, uint16_t frame_size)
+{
+    uint8_t min_len, flags;
+    switch (cmdCode)
+    {
+    case 0xf0:
+    case 0xf1:
+        min_len = 5; flags = 1;
+        break;
+    case 0xf4:
+        min_len = 13; flags = 2;
+        break;
+    case 0xf5:
+        min_len = 11; flags = 2;
+        break;
+    case 0xf6:
+    case 0xf8:
+    case 0xfb:
+#ifdef GBC_READ_DIAGNOSTICS
+    case 0xec:
+#endif
+        min_len = 11; flags = 1;
+        break;
+    case 0xf7:
+    case 0xfa:
+        min_len = 9; flags = 0;
+        break;
+    case 0xf9:
+    case 0xe7:
+    case 0xea:
+        min_len = 10; flags = 0;
+        break;
+    case 0xfc:
+        min_len = 12; flags = 0;
+        break;
+    case 0xe8:
+    case 0xeb:
+        min_len = 12; flags = 1;
+        break;
+    case 0xa0:
+        if (cmdBuf[3] > 2) return 0;
+        min_len = 6; flags = 1;
+        break;
+    case 0xa1:
+        if (cmdBuf[3] > 127) return 0;
+        min_len = 6; flags = 1;
+        break;
+    default:
+        return 0;
+    }
+    if (frame_size < min_len) return 0;
+    if ((flags & 1) && frame_size != min_len) return 0;
+    if ((flags & 2) && !(frame_size & 1)) return 0;
+    return 1;
+}
+
 void uart_cmdHandler()
 {
     uint8_t cmdCode, saved_ie;
@@ -460,12 +641,18 @@ void uart_cmdHandler()
     LED_ACT = 1;
 #endif
 
-    /* 先原子读取长度，收齐整帧后再读地址或执行动作，包含末尾 CRC 占位。
-       5500 字节原缓冲足以容纳盖中盖 4096 字节 ROM 数据帧。 */
+    /* 先原子读取长度并认领事务，收齐整帧后再读地址或执行动作。 */
     saved_ie = IE2;
     IE2 &= ~EUSB;
+#ifdef FLASHGBX_COMPAT
+    if (flashgbx_proto != PROTO_LEGACY)
+    {
+        IE2 = saved_ie;
+        return;
+    }
+#endif
     received = cmdBuf_i_wr;
-    frame_size = received >= SIZE_CMD_HEADER ? reverse2(*((uint16_t *)cmdBuf)) : 0;
+    frame_size = received >= SIZE_CMD_HEADER ? ((uint16_t)cmdBuf[0] | ((uint16_t)cmdBuf[1] << 8)) : 0;
     if (received < SIZE_CMD_HEADER || frame_size < 5 ||
         frame_size > sizeof(cmdBuf) || received != frame_size)
     {
@@ -473,37 +660,35 @@ void uart_cmdHandler()
         return;
     }
     legacy_running = 1;
+    legacy_flush_out = 0;
+    rx_pending = 0;
+#ifdef FLASHGBX_COMPAT
+    flashgbx_begin_transaction();
+#else
+    cmdEnd = 0;
+#endif
     IE2 = saved_ie;
-    if (received > 3)
-    {
-        LED_ACT = 0;
-        cmdEnd = 0;
 
-        cmdCode = cmdBuf[2];
+    LED_ACT = 0;
+    cmdCode = cmdBuf[2];
+    if (legacy_frame_valid(cmdCode, frame_size))
+    {
         switch (cmdCode)
         {
         case 0xf0: // rom id获取
-            romGetID();
+            if (legacy_prepare_power(1)) romGetID();
             break;
 
         case 0xf1: // rom chip擦除
-            romEraseChip();
+            if (legacy_prepare_power(1)) romEraseChip();
             break;
-
-            // case 0xf2: // rom blcok擦除
-            //     romEraseBlock();
-            //     break;
-
-            // case 0xf3: // rom sector擦除
-            //     romEraseSector();
-            //     break;
 
         case 0xf4: // rom program
             romProgram();
             break;
 
         case 0xf5: // rom 写入透传
-            romWrite();
+            if (legacy_prepare_power(1)) romWrite();
             break;
 
         case 0xf6: // rom 读取透传
@@ -519,16 +704,16 @@ void uart_cmdHandler()
             break;
 
         case 0xf9: // 编程flash存档
-            ramProgramFlash();
+            if (legacy_prepare_power(1)) ramProgramFlash();
             break;
 
-            // case 0xe7: // ram 带延迟写入
-            //     ramWrite_forFram();
-            //     break;
+        case 0xe7: // ram 带延迟写入
+            ramWrite_forFram();
+            break;
 
-            // case 0xe8: // ram 带延迟读取
-            //     ramRead_forFram();
-            //     break;
+        case 0xe8: // ram 带延迟读取
+            ramRead_forFram();
+            break;
 
         case 0xfa: // gbc 写入透传
             gbcWrite();
@@ -539,7 +724,7 @@ void uart_cmdHandler()
             break;
 
         case 0xfc: // gbc rom编程
-            gbcRomProgram();
+            if (legacy_prepare_power(0)) gbcRomProgram();
             break;
 
         case 0xea: // gbc 带延迟写入
@@ -552,7 +737,7 @@ void uart_cmdHandler()
 
 #ifdef GBC_READ_DIAGNOSTICS
         case 0xec: // 只读采样与端口状态排查，不参与正常烧录。
-            gbcBusProbe();
+            if (legacy_prepare_power(0)) gbcBusProbe();
             break;
 #endif
 
@@ -567,34 +752,60 @@ void uart_cmdHandler()
         default:
             break;
         }
-
-        /* 内部旧函数可以清计数，但执行期间不能提前开放 OUT。 */
-        saved_ie = IE2;
-        IE2 &= ~EUSB;
-        if (!cmdEnd) uart_clearRecvBuf();
-        legacy_running = 0;
-        if (!cmdEnd) endpointClear();
-        IE2 = saved_ie;
-        LED_ACT = 1;
     }
+
+    /* 唯一出口：统一清缓冲、恢复状态、处理取消期间挂起的新包或 flush。 */
+    saved_ie = IE2;
+    IE2 &= ~EUSB;
+    cmdBuf_i_wr = 0;
+    cmdBuf_i_rd = 0;
+#ifdef FLASHGBX_COMPAT
+    if (flashgbx_proto == PROTO_LEGACY)
+        flashgbx_proto = PROTO_DETECT;
+#endif
+    legacy_running = 0;
+    if (rx_pending)
+    {
+        rx_pending = 0;
+        usb_write_reg(INDEX, UART_RX_EP_INDEX);
+        if (usb_read_reg(OUTCSR1) & OUTOPRDY)
+        {
+            legacy_flush_out = 0;
+            uart_cmdRecv();
+            goto exit_done;
+        }
+    }
+    usb_write_reg(INDEX, UART_RX_EP_INDEX);
+    if (legacy_flush_out)
+    {
+        legacy_flush_out = 0;
+#ifdef FLASHGBX_COMPAT
+        usb_write_reg(OUTCSR1, OUTFLUSH);
+#endif
+    }
+    usb_write_reg(OUTCSR1, 0);
+exit_done:
+    IE2 = saved_ie;
+    LED_ACT = 1;
 }
 
-void romWaitForDone(uint32_t addr, uint16_t expectedValue)
+static bit romWaitForDone(uint32_t addr, uint16_t expectedValue)
 {
     uint16_t value;
     while (1)
     {
+        if (cmdEnd)
+            return 0;
         cart_romRead(addr, (uint8_t *)(&value), 1);
         value = reverse2(value);
 
         if ((value & 0x0080) == (expectedValue & 0x0080))
         {
+            if (cmdEnd)
+                return 0;
             cart_romRead(addr, (uint8_t *)(&value), 1);
-            return;
+            return !cmdEnd;
         }
-
-        if (cmdEnd)
-            return;
     }
 }
 
@@ -605,23 +816,10 @@ void romWaitForDone(uint32_t addr, uint16_t expectedValue)
 void romGetID()
 {
     uint8_t id[8];
-    uint8_t cmd[2] = {0, 0};
-    uint16_t packSize;
-
-    KEIL_BYTE16(packSize, 0) = *(cmdBuf + 1);
-    KEIL_BYTE16(packSize, 1) = *(cmdBuf + 0);
-    // 等待命令接收完成
-    while (cmdBuf_i_wr < packSize)
-        ;
-    endpointClear();
 
     /* Issue Autoselect Command Sequence */
-    cmd[0] = 0xaa;
-    cart_romWrite(0x555, cmd, 1);
-    cmd[0] = 0x55;
-    cart_romWrite(0x2aa, cmd, 1);
-    cmd[0] = 0x90;
-    cart_romWrite(0x555, cmd, 1);
+    rom_unlock();
+    rom_cmd(0x555, 0x90);
 
     //                                   e.g        S29GL256S  JS28F256
     cart_romRead(0x00, id + 0, 1); // Manufacture ID  0001h      0089h
@@ -630,10 +828,9 @@ void romGetID()
     cart_romRead(0x0f, id + 6, 1); // Device ID       2201h      2201h
 
     /* Write Software RESET command */
-    cmd[0] = 0xf0;
-    cart_romWrite(0, cmd, 1);
+    rom_cmd(0, 0xf0);
 
-    uart_clearRecvBuf();
+    if (cmdEnd) return;
     uart_responData(responCrc, 2);
     uart_responData(id, 8);
 }
@@ -644,33 +841,14 @@ void romGetID()
 // o 0xaa
 void romEraseChip()
 {
-    uint8_t cmd[2] = {0, 0};
-    uint16_t packSize;
-
-    KEIL_BYTE16(packSize, 0) = *(cmdBuf + 1);
-    KEIL_BYTE16(packSize, 1) = *(cmdBuf + 0);
-    // 等待命令接收完成
-    while (cmdBuf_i_wr < packSize)
-        ;
-    endpointClear();
-
     /* Issue inlock sequence command */
-    cmd[0] = 0xaa;
-    cart_romWrite(0x555, cmd, 1);
-    cmd[0] = 0x55;
-    cart_romWrite(0x2aa, cmd, 1);
-    cmd[0] = 0x80;
-    cart_romWrite(0x555, cmd, 1);
-    cmd[0] = 0xaa;
-    cart_romWrite(0x555, cmd, 1);
-    cmd[0] = 0x55;
-    cart_romWrite(0x2aa, cmd, 1);
+    rom_unlock();
+    rom_cmd(0x555, 0x80);
+    rom_unlock();
     /* Write Chip Erase Command to Base Address */
-    cmd[0] = 0x10;
-    cart_romWrite(0x555, cmd, 1);
+    rom_cmd(0x555, 0x10);
 
-    uart_clearRecvBuf();
-    uart_responAck();
+    if (!cmdEnd) uart_responAck();
 }
 
 // rom program
@@ -688,136 +866,62 @@ void romProgram()
     uint8_t *dataBuf;
 #endif
     uint16_t wrLen, writtenCount;
-    uint8_t cmd[2] = {0, 0};
 
-    KEIL_BYTE16(packSize, 0) = *(cmdBuf + 1);
-    KEIL_BYTE16(packSize, 1) = *(cmdBuf + 0);
-
-    // 等待命令头接收完成
-    while (cmdBuf_i_wr < (SIZE_CMD_HEADER + SIZE_BASE_ADDRESS + SIZE_BUFF_SIZE))
-        ;
-
+    packSize = (uint16_t)cmdBuf[0] | ((uint16_t)cmdBuf[1] << 8);
     // 基地址
     baseAddress = reverse4(*((uint32_t *)(cmdBuf + SIZE_CMD_HEADER)));
     // 写入总数量
-    byteCount = reverse2(*((uint16_t *)(cmdBuf))) - SIZE_CMD_HEADER - SIZE_BASE_ADDRESS - SIZE_BUFF_SIZE - SIZE_CRC;
+    byteCount = packSize - SIZE_CMD_HEADER - SIZE_BASE_ADDRESS - SIZE_BUFF_SIZE - SIZE_CRC;
     // 编程buff大小
     bufferWriteBytes = reverse2(*((uint16_t *)(cmdBuf + SIZE_CMD_HEADER + SIZE_BASE_ADDRESS)));
+    if ((baseAddress & 1) ||
+        (bufferWriteBytes != 0 && ((bufferWriteBytes & 1) || bufferWriteBytes > 512)))
+        return;
+    if (!legacy_prepare_power(1))
+        return;
     // 数据
     dataBuf = cmdBuf + SIZE_CMD_HEADER + SIZE_BASE_ADDRESS + SIZE_BUFF_SIZE;
-
-    cmdBuf_i_rd = SIZE_CMD_HEADER + SIZE_BASE_ADDRESS + SIZE_BUFF_SIZE;
     writtenCount = 0;
 
-    do
+    while (writtenCount < byteCount && !cmdEnd)
     {
-        // 不能多字节编程
         if (bufferWriteBytes == 0)
         {
-            // 剩余有效数据不足 1 word
-            for (wrLen = 0; wrLen < 2;)
-            {
-                IE2 &= ~EUSB;                      // 禁用 USB 中断
-                wrLen = cmdBuf_i_wr - cmdBuf_i_rd; // 8位单片机处理16位数据过程中遇上中断，被修改后回来，结果就可能异常，TMD
-                IE2 |= EUSB;                       // 使能 USB 中断
+            rom_unlock();
+            rom_cmd(0x555, 0xa0);
 
-                // 命令包收完了
-                if (cmdBuf_i_wr == packSize)
-                    break;
+            cart_romWrite_data(baseAddress >> 1, dataBuf, 1);
 
-                // 被主机复位了
-                if (cmdEnd)
-                {
-                    cmdEnd = 0;
-                    return;
-                }
-            }
-
-            /* Issue Load Write Buffer Command Sequence */
-            /* Issue unlock command sequence */
-            cmd[0] = 0xaa;
-            cart_romWrite(0x555, cmd, 1);
-            cmd[0] = 0x55;
-            cart_romWrite(0x2aa, cmd, 1);
-            /* Write Program Command */
-            cmd[0] = 0xa0;
-            cart_romWrite(0x555, cmd, 1);
-
-            cart_romWrite_data(baseAddress >> 1,
-                          dataBuf,
-                          1);
-
-            romWaitForDone(baseAddress >> 1,
-                           reverse2(*((uint16_t *)dataBuf)));
+            if (!romWaitForDone(baseAddress >> 1, reverse2(*((uint16_t *)dataBuf))))
+                return;
 
             baseAddress += 2;
             dataBuf += 2;
             writtenCount += 2;
-            cmdBuf_i_rd += 2;
         }
-        // 可以多字节编程
         else
         {
-            // 剩余数据不够1个write buffer
-            for (wrLen = 0; wrLen < bufferWriteBytes;)
-            {
-                IE2 &= ~EUSB;                      // 禁用 USB 中断
-                wrLen = cmdBuf_i_wr - cmdBuf_i_rd; // 8位单片机处理16位数据过程中遇上中断，被修改后回来，结果就可能异常，TMD
-                IE2 |= EUSB;                       // 使能 USB 中断
+            wrLen = min(byteCount - writtenCount, bufferWriteBytes);
 
-                // 命令包收完了
-                if (cmdBuf_i_wr == packSize)
-                    break;
+            rom_unlock();
+            rom_cmd(baseAddress >> 1, 0x25);
+            rom_cmd(baseAddress >> 1, wrLen / 2 - 1);
 
-                // 被主机复位了
-                if (cmdEnd)
-                {
-                    cmdEnd = 0;
-                    return;
-                }
-            }
+            cart_romWrite_data(baseAddress >> 1, dataBuf, wrLen / 2);
 
-            wrLen = min(wrLen, byteCount - writtenCount);
-            wrLen = min(wrLen, bufferWriteBytes);
+            rom_cmd(baseAddress >> 1, 0x29);
 
-            /* Issue Load Write Buffer Command Sequence */
-            /* Issue unlock command sequence */
-            cmd[0] = 0xaa;
-            cart_romWrite(0x555, cmd, 1);
-            cmd[0] = 0x55;
-            cart_romWrite(0x2aa, cmd, 1);
-            /* Issue Write to Buffer Command at Sector Address */
-            cmd[0] = 0x25;
-            cart_romWrite(baseAddress >> 1, cmd, 1);
-
-            /* Write Number of Locations to program */
-            *((uint16_t *)cmd) = reverse2(wrLen / 2 - 1);
-            cart_romWrite(baseAddress >> 1, cmd, 1);
-
-            /* Load Data into Buffer */
-            cart_romWrite_data(baseAddress >> 1,
-                          dataBuf,
-                          wrLen / 2);
-
-            /* Issue Program Buffer to Flash command */
-            cmd[0] = 0x29;
-            cart_romWrite(baseAddress >> 1, cmd, 1);
-
-            romWaitForDone(
-                (baseAddress + wrLen - 2) >> 1,
-                reverse2(*((uint16_t *)(dataBuf + wrLen - 2))));
+            if (!romWaitForDone((baseAddress + wrLen - 2) >> 1,
+                                reverse2(*((uint16_t *)(dataBuf + wrLen - 2)))))
+                return;
 
             baseAddress += wrLen;
             dataBuf += wrLen;
             writtenCount += wrLen;
-            cmdBuf_i_rd += wrLen;
         }
-    } while (writtenCount < byteCount);
+    }
 
-    // 回复ack
-    uart_responAck();
-    uart_clearRecvBuf();
-    endpointClear();
+    if (!cmdEnd) uart_responAck();
 }
 
 // rom写入透传
@@ -827,67 +931,25 @@ void romWrite()
 {
     uint32_t baseAddress;
     uint16_t byteCount;
-    uint16_t wrLen, writtenCount;
     uint8_t *dataBuf;
     uint16_t packSize;
 
-    KEIL_BYTE16(packSize, 0) = *(cmdBuf + 1);
-    KEIL_BYTE16(packSize, 1) = *(cmdBuf + 0);
-
+    packSize = (uint16_t)cmdBuf[0] | ((uint16_t)cmdBuf[1] << 8);
     // 基地址
     baseAddress = reverse4(*((uint32_t *)(cmdBuf + SIZE_CMD_HEADER)));
     // 写入总数量
-    byteCount = reverse2(*((uint16_t *)(cmdBuf))) - SIZE_CMD_HEADER - SIZE_BASE_ADDRESS - SIZE_CRC;
+    byteCount = packSize - SIZE_CMD_HEADER - SIZE_BASE_ADDRESS - SIZE_CRC;
     // 数据
     dataBuf = cmdBuf + SIZE_CMD_HEADER + SIZE_BASE_ADDRESS;
 
-    
-
-    cmdBuf_i_rd = SIZE_CMD_HEADER + SIZE_BASE_ADDRESS;
-    writtenCount = 0;
-
     cart_gbaRomAddrSetup(baseAddress);
-    do
-    {
-        // 剩余有效数据不足 1 word，等下一个usb数据包
-        for (wrLen = 0; wrLen < 2;)
-        {
-            IE2 &= ~EUSB;
-            wrLen = cmdBuf_i_wr - cmdBuf_i_rd;
-            IE2 |= EUSB;
-
-            // 命令包收完了
-            if (cmdBuf_i_wr == packSize)
-                break;
-
-            // 被主机复位了
-            if (cmdEnd)
-            {
-                cmdEnd = 0;
-                return;
-            }
-        }
-
-        wrLen = min(wrLen, byteCount - writtenCount);
-        wrLen = wrLen & 0xfffe; // 按word对齐
-
-        cart_romWrite_continuous(baseAddress,
-                                 dataBuf,
-                                 wrLen / 2);
-
-        baseAddress += wrLen / 2;
-        dataBuf += wrLen;
-        writtenCount += wrLen;
-        cmdBuf_i_rd += wrLen;
-    } while (writtenCount < byteCount); // 数据还没发完
-
-    
+    if (!cmdEnd)
+        cart_romWrite_continuous(baseAddress, dataBuf, byteCount / 2);
     CART_CS1 = 1;
+    cart_setDirection_a(0);
+    cart_setDirection_ad(0);
 
-    // 回复ack
-    uart_responAck();
-    uart_clearRecvBuf();
-    endpointClear();
+    if (!cmdEnd) uart_responAck();
 }
 
 // rom 读取透传
@@ -897,141 +959,146 @@ void romRead()
 {
     uint32_t baseAddress; // 基地址
     uint16_t byteCount;   // 读取总数量
-    uint16_t rdLen, i;
-    uint16_t packSize;
-
-    KEIL_BYTE16(packSize, 0) = *(cmdBuf + 1);
-    KEIL_BYTE16(packSize, 1) = *(cmdBuf + 0);
-
-    // 等待命令接收完成
-    while (cmdBuf_i_wr < packSize)
-        ;
-    uart_responData(responCrc, 2);
+    uint16_t rdLen, i, words;
+    uint8_t skip;
 
     // 基地址
     baseAddress = reverse4(*((uint32_t *)(cmdBuf + SIZE_CMD_HEADER)));
     // 读取总数量
     byteCount = reverse2(*((uint16_t *)(cmdBuf + SIZE_CMD_HEADER + SIZE_BASE_ADDRESS)));
+    if (baseAddress >= 0x2000000UL || byteCount > 0x2000000UL - baseAddress)
+        return;
+    if (byteCount > 0 && !legacy_prepare_power(1))
+        return;
 
-    for (i = 0; i < byteCount;)
+    uart_responData(responCrc, 2);
+
+    for (i = 0; i < byteCount && !cmdEnd;)
     {
-        rdLen = byteCount - i;
-        rdLen = min(rdLen, (sizeof(responBuf) - 2)); // 把端点fifo写满会发不出去，原因未知
+        skip = (uint8_t)(baseAddress & 1);
+        rdLen = min(byteCount - i, (sizeof(responBuf) - 2)); // 保留 62B 短包上限，skip=1 时至多占满 64B
+        words = (rdLen + skip + 1) >> 1;
 
-        cart_romRead(
-            (baseAddress + i) >> 1,
-            responBuf,
-            rdLen / 2);
+        cart_romRead(baseAddress >> 1, responBuf, words);
+        if (cmdEnd) return;
+        uart_responData(responBuf + skip, rdLen);
 
-        uart_responData(responBuf, rdLen);
-
+        baseAddress += rdLen;
         i += rdLen;
     }
-
-    uart_clearRecvBuf();
-    endpointClear();
 }
 
-// ram写入
-// i 2B.包大小 0xf7 4B.基地址 nB.写入数据 2B.CRC
-// o 0xaa
-void ramWrite()
+static void memWrite(uint8_t mode)
 {
     uint32_t baseAddress;
     uint16_t byteCount;
     uint16_t wrLen, writtenCount;
     uint8_t *dataBuf;
     uint16_t packSize;
+    uint8_t hdrSize, latency = 0, ii;
 
-    KEIL_BYTE16(packSize, 0) = *(cmdBuf + 1);
-    KEIL_BYTE16(packSize, 1) = *(cmdBuf + 0);
+    packSize = (uint16_t)cmdBuf[0] | ((uint16_t)cmdBuf[1] << 8);
+    hdrSize = (mode & 2) ? (SIZE_CMD_HEADER + SIZE_BASE_ADDRESS + SIZE_LATENCY)
+                         : (SIZE_CMD_HEADER + SIZE_BASE_ADDRESS);
+    byteCount = packSize - hdrSize - SIZE_CRC;
+    if (byteCount == 0)
+    {
+        if (!cmdEnd) uart_responAck();
+        return;
+    }
+    if (!legacy_prepare_power(!(mode & 1)))
+        return;
 
-    // 基地址
     baseAddress = reverse4(*((uint32_t *)(cmdBuf + SIZE_CMD_HEADER)));
-    // 写入总数量
-    byteCount = reverse2(*((uint16_t *)(cmdBuf))) - SIZE_CMD_HEADER - SIZE_BASE_ADDRESS - SIZE_CRC;
-    // 数据
-    dataBuf = cmdBuf + SIZE_CMD_HEADER + SIZE_BASE_ADDRESS;
-
-    cmdBuf_i_rd = SIZE_CMD_HEADER + SIZE_BASE_ADDRESS;
+    if (mode & 2)
+        latency = *(cmdBuf + SIZE_CMD_HEADER + SIZE_BASE_ADDRESS);
+    dataBuf = cmdBuf + hdrSize;
     writtenCount = 0;
 
-    do
+    while (writtenCount < byteCount && !cmdEnd)
     {
-        // 剩余有效数据不足 1 byte，等下一个usb数据包
-        for (wrLen = 0; wrLen < 1;)
+        wrLen = (mode & 2) ? 1 : (byteCount - writtenCount);
+
+        if (mode & 1)
+            cart_gbcWrite(baseAddress, dataBuf, wrLen);
+        else
+            cart_ramWrite(baseAddress, dataBuf, wrLen);
+
+        if (mode & 2)
         {
-            IE2 &= ~EUSB;
-            wrLen = cmdBuf_i_wr - cmdBuf_i_rd;
-            IE2 |= EUSB;
-
-            // 命令包收完了
-            if (cmdBuf_i_wr == packSize)
-                break;
-
-            // 被主机复位了
-            if (cmdEnd)
-            {
-                cmdEnd = 0;
-                return;
-            }
+            for (ii = 0; ii < latency; ii++)
+                NOP(1);
         }
-
-        wrLen = min(wrLen, byteCount - writtenCount);
-
-        cart_ramWrite(baseAddress, dataBuf, wrLen);
 
         baseAddress += wrLen;
         dataBuf += wrLen;
         writtenCount += wrLen;
-        cmdBuf_i_rd += wrLen;
-    } while (writtenCount < byteCount); // 数据还没发完
+    }
 
-    // 回复ack
-    uart_responAck();
-    uart_clearRecvBuf();
-    endpointClear();
+    if (!cmdEnd) uart_responAck();
 }
+
+static void memRead(uint8_t mode)
+{
+    uint32_t baseAddress;
+    uint16_t byteCount;
+    uint16_t rdLen, readCount, i;
+    uint8_t latency = 0, ii;
+
+    baseAddress = reverse4(*((uint32_t *)(cmdBuf + SIZE_CMD_HEADER)));
+    byteCount = reverse2(*((uint16_t *)(cmdBuf + SIZE_CMD_HEADER + SIZE_BASE_ADDRESS)));
+    if (byteCount > 0 && !legacy_prepare_power(!(mode & 1)))
+        return;
+    if (mode & 2)
+        latency = *(cmdBuf + SIZE_CMD_HEADER + SIZE_BASE_ADDRESS + SIZE_BYTE_COUNT);
+
+    uart_responData(responCrc, 2);
+
+    for (readCount = 0; readCount < byteCount && !cmdEnd;)
+    {
+        rdLen = min(byteCount - readCount, (sizeof(responBuf) - 1));
+
+        if (mode & 2)
+        {
+            for (i = 0; i < rdLen && !cmdEnd; i++)
+            {
+                if (mode & 1)
+                    cart_gbcRead(baseAddress, responBuf + i, 1);
+                else
+                    cart_ramRead(baseAddress, responBuf + i, 1);
+                for (ii = 0; ii < latency; ii++)
+                    NOP(1);
+                baseAddress++;
+            }
+        }
+        else
+        {
+            if (mode & 1)
+                cart_gbcRead(baseAddress, responBuf, rdLen);
+            else
+                cart_ramRead(baseAddress, responBuf, rdLen);
+            baseAddress += rdLen;
+        }
+
+        if (cmdEnd) return;
+        uart_responData(responBuf, rdLen);
+        readCount += rdLen;
+    }
+}
+
+// ram写入
+// i 2B.包大小 0xf7 4B.基地址 nB.写入数据 2B.CRC
+// o 0xaa
+void ramWrite() { memWrite(0); }
 
 // ram 读取
 // i 2B.包大小 0xf8 4B.基地址 2B.读取数量 2B.CRC
 // o 2B.CRC nB.数据
-void ramRead()
-{
-    uint32_t baseAddress; // 基地址
-    uint16_t byteCount;   // 读取总数量
-    uint16_t rdLen, i;
-    uint16_t packSize;
+void ramRead() { memRead(0); }
 
-    KEIL_BYTE16(packSize, 0) = *(cmdBuf + 1);
-    KEIL_BYTE16(packSize, 1) = *(cmdBuf + 0);
+void ramWrite_forFram() { memWrite(2); }
 
-    // 等待命令接收完成
-    while (cmdBuf_i_wr < packSize)
-        ;
-    uart_responData(responCrc, 2);
-
-    // 基地址
-    baseAddress = reverse4(*((uint32_t *)(cmdBuf + SIZE_CMD_HEADER)));
-    // 读取总数量
-    byteCount = reverse2(*((uint16_t *)(cmdBuf + SIZE_CMD_HEADER + SIZE_BASE_ADDRESS)));
-
-    for (i = 0; i < byteCount;)
-    {
-        rdLen = byteCount - i;
-        rdLen = min(rdLen, (sizeof(responBuf) - 1)); // 把端点fifo写满会发不出去，原因未知
-
-        cart_ramRead(baseAddress, responBuf, rdLen);
-
-        uart_responData(responBuf, rdLen);
-
-        baseAddress += rdLen;
-        i += rdLen;
-    }
-
-    uart_clearRecvBuf();
-    endpointClear();
-}
+void ramRead_forFram() { memRead(2); }
 
 void ramProgramFlash()
 {
@@ -1039,178 +1106,47 @@ void ramProgramFlash()
     uint32_t baseAddress;
     uint16_t byteCount;
     uint8_t *dataBuf;
-    uint16_t wrLen, writtenCount;
+    uint16_t writtenCount;
     uint8_t cmd;
 
-    KEIL_BYTE16(packSize, 0) = *(cmdBuf + 1);
-    KEIL_BYTE16(packSize, 1) = *(cmdBuf + 0);
-
-    // 等待命令头接收完成
-    while (cmdBuf_i_wr < (SIZE_CMD_HEADER + SIZE_BASE_ADDRESS))
-        ;
-
+    packSize = (uint16_t)cmdBuf[0] | ((uint16_t)cmdBuf[1] << 8);
     // 基地址
     baseAddress = reverse4(*((uint32_t *)(cmdBuf + SIZE_CMD_HEADER)));
     // 写入总数量
-    byteCount = reverse2(*((uint16_t *)(cmdBuf))) - SIZE_CMD_HEADER - SIZE_BASE_ADDRESS - SIZE_CRC;
+    byteCount = packSize - SIZE_CMD_HEADER - SIZE_BASE_ADDRESS - SIZE_CRC;
     // 数据
     dataBuf = cmdBuf + SIZE_CMD_HEADER + SIZE_BASE_ADDRESS;
-
-    cmdBuf_i_rd = SIZE_CMD_HEADER + SIZE_BASE_ADDRESS + SIZE_BUFF_SIZE;
     writtenCount = 0;
 
-    do
+    while (writtenCount < byteCount && !cmdEnd)
     {
-        // 剩余有效数据不足 1 byte
-        for (wrLen = 0; wrLen < 1;)
-        {
-            IE2 &= ~EUSB;
-            wrLen = cmdBuf_i_wr - cmdBuf_i_rd;
-            IE2 |= EUSB;
-
-            // 命令包收完了
-            if (cmdBuf_i_wr == packSize)
-                break;
-
-            // 被主机复位了
-            if (cmdEnd)
-            {
-                cmdEnd = 0;
-                return;
-            }
-        }
-
-        cmd = 0xaa;
-        cart_ramWrite(0x5555, &cmd, 1);
-        cmd = 0x55;
-        cart_ramWrite(0x2aaa, &cmd, 1);
-        cmd = 0xa0;
-        cart_ramWrite(0x5555, &cmd, 1); // FLASH_COMMAND_PROGRAM
+        ram_cmd(0x5555, 0xaa);
+        ram_cmd(0x2aaa, 0x55);
+        ram_cmd(0x5555, 0xa0); // FLASH_COMMAND_PROGRAM
         cart_ramWrite((uint16_t)(baseAddress), dataBuf, 1);
 
         // wait for done
         do
         {
+            if (cmdEnd) return;
             cart_ramRead((uint16_t)(baseAddress), &cmd, 1);
-            if (cmdEnd)
-            {
-                cmdEnd = 0;
-                return;
-            }
         } while (cmd != *dataBuf);
 
         baseAddress++;
         dataBuf++;
         writtenCount++;
-        cmdBuf_i_rd++;
-    } while (writtenCount < byteCount);
+    }
 
-    uart_responAck();
-    uart_clearRecvBuf();
-    endpointClear();
+    if (!cmdEnd) uart_responAck();
 }
 
 ////////////////////////////////////////////////////////////
 /// 下面是gbc的功能
 ////////////////////////////////////////////////////////////
 
-void gbcWrite()
-{
-    uint32_t baseAddress;
-    uint16_t byteCount;
-    uint16_t wrLen, writtenCount;
-    uint8_t *dataBuf;
-    uint16_t packSize;
+void gbcWrite() { memWrite(1); }
 
-    KEIL_BYTE16(packSize, 0) = *(cmdBuf + 1);
-    KEIL_BYTE16(packSize, 1) = *(cmdBuf + 0);
-
-    // 基地址
-    baseAddress = reverse4(*((uint32_t *)(cmdBuf + SIZE_CMD_HEADER)));
-    // 写入总数量
-    byteCount = reverse2(*((uint16_t *)(cmdBuf))) - SIZE_CMD_HEADER - SIZE_BASE_ADDRESS - SIZE_CRC;
-    // 数据
-    dataBuf = cmdBuf + SIZE_CMD_HEADER + SIZE_BASE_ADDRESS;
-
-    
-
-    cmdBuf_i_rd = SIZE_CMD_HEADER + SIZE_BASE_ADDRESS;
-    writtenCount = 0;
-
-    do
-    {
-        // 剩余有效数据不足 1 byte，等下一个usb数据包
-        for (wrLen = 0; wrLen < 1;)
-        {
-            IE2 &= ~EUSB;
-            wrLen = cmdBuf_i_wr - cmdBuf_i_rd;
-            IE2 |= EUSB;
-
-            // 命令包收完了
-            if (cmdBuf_i_wr == packSize)
-                break;
-
-            // 被主机复位了
-            if (cmdEnd)
-            {
-                cmdEnd = 0;
-                return;
-            }
-        }
-
-        wrLen = min(wrLen, byteCount - writtenCount);
-
-        cart_gbcWrite(baseAddress, dataBuf, wrLen);
-
-        baseAddress += wrLen;
-        dataBuf += wrLen;
-        writtenCount += wrLen;
-        cmdBuf_i_rd += wrLen;
-    } while (writtenCount < byteCount); // 数据还没发完
-
-    // 回复ack
-    uart_responAck();
-    uart_clearRecvBuf();
-    endpointClear();
-}
-
-void gbcRead()
-{
-    uint32_t baseAddress; // 基地址
-    uint16_t byteCount;   // 读取总数量
-    uint16_t rdLen, i;
-    uint16_t packSize;
-
-    KEIL_BYTE16(packSize, 0) = *(cmdBuf + 1);
-    KEIL_BYTE16(packSize, 1) = *(cmdBuf + 0);
-
-    // 等待命令接收完成
-    while (cmdBuf_i_wr < packSize)
-        ;
-    uart_responData(responCrc, 2);
-
-    // 基地址
-    baseAddress = reverse4(*((uint32_t *)(cmdBuf + SIZE_CMD_HEADER)));
-    // 读取总数量
-    byteCount = reverse2(*((uint16_t *)(cmdBuf + SIZE_CMD_HEADER + SIZE_BASE_ADDRESS)));
-
-    for (i = 0; i < byteCount;)
-    {
-        rdLen = byteCount - i;
-        rdLen = min(rdLen, (sizeof(responBuf) - 1)); // 把端点fifo写满会发不出去，原因未知
-
-        cart_gbcRead(baseAddress, responBuf, rdLen);
-
-        uart_responData(responBuf, rdLen);
-
-        baseAddress += rdLen;
-        i += rdLen;
-    }
-
-    // 返回数据
-    uart_clearRecvBuf();
-    endpointClear();
-}
+void gbcRead() { memRead(1); }
 
 void gbcRomProgram()
 {
@@ -1222,275 +1158,83 @@ void gbcRomProgram()
     uint16_t wrLen, writtenCount;
     uint8_t cmd;
 
-    KEIL_BYTE16(packSize, 0) = *(cmdBuf + 1);
-    KEIL_BYTE16(packSize, 1) = *(cmdBuf + 0);
-
-    // 等待命令头接收完成
-    while (cmdBuf_i_wr < (SIZE_CMD_HEADER + SIZE_BASE_ADDRESS + SIZE_BUFF_SIZE))
-        ;
-
+    packSize = (uint16_t)cmdBuf[0] | ((uint16_t)cmdBuf[1] << 8);
     // 基地址
     baseAddress = reverse4(*((uint32_t *)(cmdBuf + SIZE_CMD_HEADER)));
     // 写入总数量
-    byteCount = reverse2(*((uint16_t *)(cmdBuf))) - SIZE_CMD_HEADER - SIZE_BASE_ADDRESS - SIZE_BUFF_SIZE - SIZE_CRC;
+    byteCount = packSize - SIZE_CMD_HEADER - SIZE_BASE_ADDRESS - SIZE_BUFF_SIZE - SIZE_CRC;
     // 编程buff大小
     bufferWriteBytes = reverse2(*((uint16_t *)(cmdBuf + SIZE_CMD_HEADER + SIZE_BASE_ADDRESS)));
+    if (bufferWriteBytes > 256)
+        return;
     // 数据
     dataBuf = cmdBuf + SIZE_CMD_HEADER + SIZE_BASE_ADDRESS + SIZE_BUFF_SIZE;
-
-    cmdBuf_i_rd = SIZE_CMD_HEADER + SIZE_BASE_ADDRESS + SIZE_BUFF_SIZE;
     writtenCount = 0;
 
-    do
+    while (writtenCount < byteCount && !cmdEnd)
     {
-        // 不能多字节编程编程
         if (bufferWriteBytes == 0)
         {
-            // 剩余有效数据不足 1 byte
-            for (wrLen = 0; wrLen < 1;)
-            {
-                IE2 &= ~EUSB;                      // 禁用 USB 中断
-                wrLen = cmdBuf_i_wr - cmdBuf_i_rd; // 8位单片机处理16位数据过程中遇上中断，被修改后回来，结果就可能异常，TMD
-                IE2 |= EUSB;                       // 使能 USB 中断
-
-                // 命令包收完了
-                if (cmdBuf_i_wr == packSize)
-                    break;
-
-                // 被主机复位了
-                if (cmdEnd)
-                {
-                    cmdEnd = 0;
-                    return;
-                }
-            }
-
-            cmd = 0xaa;
-            cart_gbcWrite(0xaaa, &cmd, 1);
-            cmd = 0x55;
-            cart_gbcWrite(0x555, &cmd, 1);
-            cmd = 0xa0;
-            cart_gbcWrite(0xaaa, &cmd, 1); // FLASH_COMMAND_PROGRAM
+            gbc_unlock();
+            gbc_cmd(0xaaa, 0xa0); // FLASH_COMMAND_PROGRAM
             cart_gbcWrite(baseAddress, dataBuf, 1);
 
-            // wait for done
             do
             {
+                if (cmdEnd) return;
                 cart_gbcRead(baseAddress, &cmd, 1);
-
-                // 被主机复位了
-                if (cmdBuf_i_wr == 0)
-                {
-                    return;
-                }
             } while (cmd != *dataBuf);
 
             baseAddress += 1;
             dataBuf += 1;
             writtenCount += 1;
-            cmdBuf_i_rd += 1;
         }
-        // 可以多字节编程
         else
         {
-            // 剩余数据不够1个write buffer
-            for (wrLen = 0; wrLen < bufferWriteBytes;)
-            {
-                IE2 &= ~EUSB;                      // 禁用 USB 中断
-                wrLen = cmdBuf_i_wr - cmdBuf_i_rd; // 8位单片机处理16位数据过程中遇上中断，被修改后回来，结果就可能异常，TMD
-                IE2 |= EUSB;                       // 使能 USB 中断
+            wrLen = min(byteCount - writtenCount, bufferWriteBytes);
 
-                // 命令包收完了
-                if (cmdBuf_i_wr == packSize)
-                    break;
+            gbc_unlock();
+            gbc_cmd(baseAddress, 0x25);
+            gbc_cmd(baseAddress, (uint8_t)(wrLen - 1));
 
-                // 被主机复位了
-                if (cmdEnd)
-                {
-                    cmdEnd = 0;
-                    return;
-                }
-            }
+            cart_gbcWrite(baseAddress, dataBuf, wrLen);
 
-            wrLen = min(wrLen, byteCount - writtenCount);
-            wrLen = min(wrLen, bufferWriteBytes);
+            gbc_cmd(baseAddress, 0x29);
 
-            cmd = 0xaa;
-            cart_gbcWrite(0xaaa, &cmd, 1);
-            cmd = 0x55;
-            cart_gbcWrite(0x555, &cmd, 1);
-            cmd = 0x25;
-            cart_gbcWrite(baseAddress, &cmd, 1);
-
-            cmd = wrLen - 1;
-            cart_gbcWrite(baseAddress, &cmd, 1);
-
-            cart_gbcWrite(baseAddress,
-                          dataBuf,
-                          wrLen);
-
-            cmd = 0x29;
-            cart_gbcWrite(baseAddress, &cmd, 1);
-
-            // wait for done
             do
             {
+                if (cmdEnd) return;
                 cart_gbcRead(baseAddress + wrLen - 1, &cmd, 1);
-
-                // 被主机复位了
-                if (cmdBuf_i_wr == 0)
-                {
-                    return;
-                }
             } while (cmd != *(dataBuf + wrLen - 1));
 
             baseAddress += wrLen;
             dataBuf += wrLen;
             writtenCount += wrLen;
-            cmdBuf_i_rd += wrLen;
         }
-
-    } while (writtenCount < byteCount);
-
-    // 回复ack
-    uart_responAck();
-    uart_clearRecvBuf();
-    endpointClear();
-}
-
-void gbcWrite_forFram()
-{
-    uint32_t baseAddress;
-    uint16_t byteCount;
-    uint16_t wrLen, writtenCount;
-    uint8_t *dataBuf;
-    uint16_t packSize;
-    uint8_t latency, ii;
-
-    KEIL_BYTE16(packSize, 0) = *(cmdBuf + 1);
-    KEIL_BYTE16(packSize, 1) = *(cmdBuf + 0);
-
-    // 等待命令头接收完成
-    while (cmdBuf_i_wr < (SIZE_CMD_HEADER + SIZE_BASE_ADDRESS + SIZE_LATENCY))
-        ;
-
-    // 基地址
-    baseAddress = reverse4(*((uint32_t *)(cmdBuf + SIZE_CMD_HEADER)));
-    // 写入总数量
-    byteCount = reverse2(*((uint16_t *)(cmdBuf))) - SIZE_CMD_HEADER - SIZE_BASE_ADDRESS - SIZE_LATENCY - SIZE_CRC;
-    // 延迟周期
-    latency = *(cmdBuf + SIZE_CMD_HEADER + SIZE_BASE_ADDRESS);
-    // 数据
-    dataBuf = cmdBuf + SIZE_CMD_HEADER + SIZE_BASE_ADDRESS + SIZE_LATENCY;
-
-    cmdBuf_i_rd = SIZE_CMD_HEADER + SIZE_BASE_ADDRESS + SIZE_LATENCY;
-    writtenCount = 0;
-    do
-    {
-        // 剩余有效数据不足 1 byte，等下一个usb数据包
-        for (wrLen = 0; wrLen < 1;)
-        {
-            IE2 &= ~EUSB;
-            wrLen = cmdBuf_i_wr - cmdBuf_i_rd;
-            IE2 |= EUSB;
-
-            // 命令包收完了
-            if (cmdBuf_i_wr == packSize)
-                break;
-
-            // 被主机复位了
-            if (cmdEnd)
-            {
-                cmdEnd = 0;
-                return;
-            }
-        }
-
-        wrLen = min(wrLen, byteCount - writtenCount);
-
-        cart_gbcWrite(baseAddress, dataBuf, 1); // 逐个字节写
-        for (ii = 0; ii < latency; ii++)
-            NOP(1);
-
-        baseAddress++;
-        dataBuf++;
-        writtenCount++;
-        cmdBuf_i_rd++;
-    } while (writtenCount < byteCount); // 数据还没发完
-
-    // 回复ack
-    uart_responAck();
-    uart_clearRecvBuf();
-    endpointClear();
-}
-
-void gbcRead_forFram()
-{
-    uint32_t baseAddress;
-    uint16_t byteCount;
-    uint16_t rdLen, readCount, i;
-    uint16_t packSize;
-    uint8_t latency, ii;
-
-    KEIL_BYTE16(packSize, 0) = *(cmdBuf + 1);
-    KEIL_BYTE16(packSize, 1) = *(cmdBuf + 0);
-
-    // 等待命令接收完成
-    while (cmdBuf_i_wr < packSize)
-        ;
-    uart_responData(responCrc, 2);
-
-    // 基地址
-    baseAddress = reverse4(*((uint32_t *)(cmdBuf + SIZE_CMD_HEADER)));
-    // 读取总数量
-    byteCount = reverse2(*((uint16_t *)(cmdBuf + SIZE_CMD_HEADER + SIZE_BASE_ADDRESS)));
-    // 延迟周期
-    latency = *(cmdBuf + SIZE_CMD_HEADER + SIZE_BASE_ADDRESS + SIZE_BYTE_COUNT);
-
-    for (readCount = 0; readCount < byteCount;)
-    {
-        rdLen = byteCount - readCount;
-        rdLen = min(rdLen, (sizeof(responBuf) - 1)); // 把端点fifo写满会发不出去，原因未知
-
-        for (i = 0; i < rdLen; i++)
-        {
-            cart_gbcRead(baseAddress, responBuf + i, 1); // 逐个字节读
-            for (ii = 0; ii < latency; ii++)
-                NOP(1);
-            baseAddress++;
-        }
-
-        uart_responData(responBuf, rdLen);
-
-        readCount += rdLen;
     }
 
-    uart_clearRecvBuf();
-    endpointClear();
+    if (!cmdEnd) uart_responAck();
 }
+
+void gbcWrite_forFram() { memWrite(3); }
+
+void gbcRead_forFram() { memRead(3); }
 
 #ifdef GBC_READ_DIAGNOSTICS
 // 本次排查使用 11 字节帧：长度、EC、地址 4 字节、保留 2 字节、CRC 2 字节。
 void gbcBusProbe()
 {
-    uint16_t packSize;
     uint32_t address;
     uint8_t i;
-    KEIL_BYTE16(packSize, 0) = *(cmdBuf + 1);
-    KEIL_BYTE16(packSize, 1) = *(cmdBuf + 0);
-    while (cmdBuf_i_wr < packSize)
-        ;
-    if (packSize == 11)
+    address = reverse4(*((uint32_t *)(cmdBuf + SIZE_CMD_HEADER)));
+    cart_gbcProbe(address, responBuf, cmdBuf[7]);
+    for (i = 0; i < 3; i++)
+        responBuf[i + 3] = responBuf[i];
+    if (!cmdEnd)
     {
-        address = reverse4(*((uint32_t *)(cmdBuf + SIZE_CMD_HEADER)));
-        cart_gbcProbe(address, responBuf, cmdBuf[7]);
-        for (i = 0; i < 3; i++)
-            responBuf[i + 3] = responBuf[i];
         uart_responData(responCrc, 2);
         uart_responData(responBuf, 16);
     }
-    uart_clearRecvBuf();
-    endpointClear();
 }
 #endif
 
@@ -1500,22 +1244,17 @@ void gbcBusProbe()
 // o 无返回
 void cart_power()
 {
-    uint16_t packSize;
-    uint8_t val;
-
-    KEIL_BYTE16(packSize, 0) = *(cmdBuf + 1);
-    KEIL_BYTE16(packSize, 1) = *(cmdBuf + 0);
-
-    // 等待命令接收完成
-    while (cmdBuf_i_wr < packSize)
-        ;
-
-    val = cmdBuf[3];
-
-    board_setPower(val);
-
-    uart_clearRecvBuf();
-    endpointClear();
+    uint8_t val = cmdBuf[3];
+    if (val == 0)
+    {
+        legacy_power_off = 1;
+        board_setPower(0);
+    }
+    else
+    {
+        legacy_power_off = 0;
+        legacy_power_on(val);
+    }
 }
 
 // phi分频输出
@@ -1524,20 +1263,5 @@ void cart_power()
 // o 无返回
 void cart_phi()
 {
-    uint16_t packSize;
-    uint8_t val;
-
-    KEIL_BYTE16(packSize, 0) = *(cmdBuf + 1);
-    KEIL_BYTE16(packSize, 1) = *(cmdBuf + 0);
-
-    // 等待命令接收完成
-    while (cmdBuf_i_wr < packSize)
-        ;
-
-    val = cmdBuf[3];
-
-    CLK_SYSCLKO_Divider(val); // 分频系数 0~127, 0:不输出
-
-    uart_clearRecvBuf();
-    endpointClear();
+    CLK_SYSCLKO_Divider(cmdBuf[3]); // 分频系数 0~127, 0:不输出
 }
